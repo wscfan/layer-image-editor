@@ -29,9 +29,13 @@
 
 <!-- ============ 工具选项栏（按当前工具动态显示） ============ -->
 <section id="optionsbar">
-  <div class="opt" data-show="brush eraser fill rect ellipse text picker">
-    <label for="brushColor">颜色</label>
+  <div class="opt" data-show="brush eraser fill rect ellipse text picker wand">
+    <label for="brushColor">前景</label>
     <input type="color" id="brushColor" value="#2563eb">
+    <label for="bgColor">背景</label>
+    <input type="color" id="bgColor" value="#ffffff">
+    <button type="button" class="mini" id="btnSwapColors" title="交换前景/背景色 (X)">⇄</button>
+    <button type="button" class="mini" id="btnResetColors" title="重置为黑/白 (D)">黑白</button>
   </div>
   <div class="opt" data-show="brush eraser">
     <label for="brushSize">大小</label>
@@ -48,11 +52,25 @@
     <input type="range" id="toolOpacity" min="1" max="100" value="100">
     <span class="val" id="toolOpacityVal">100%</span>
   </div>
-  <div class="opt" data-show="fill">
+  <div class="opt" data-show="fill wand">
     <label for="fillTolerance">容差</label>
     <input type="range" id="fillTolerance" min="0" max="255" value="32">
     <span class="val" id="fillToleranceVal">32</span>
   </div>
+  <div class="opt" data-show="wand">
+    <label for="wandContiguous">连续</label>
+    <input type="checkbox" id="wandContiguous" checked>
+    <span class="val">取样区域</span>
+  </div>
+  <div class="opt tip" data-show="lasso"><span>按住拖拽自由圈选 · Shift=加选 · Alt=减选 · 松开自动闭合</span></div>
+  <div class="opt tip" data-show="wand"><span>点击颜色取样建立选区 · Shift=加选 · Alt=减选 · 容差与「连续」可调</span></div>
+  <div class="opt" data-show="crop">
+    <label>裁剪</label>
+    <span class="val" id="cropSize">—</span>
+    <button type="button" class="mini" id="btnCropApply" title="应用裁剪 (Enter)">✓ 应用</button>
+    <button type="button" class="mini" id="btnCropCancel" title="取消裁剪 (Esc)">✕ 取消</button>
+  </div>
+  <div class="opt tip" data-show="crop"><span>拖拽出裁剪区域（带三分构图线）· Shift 约束比例 · Enter 应用 · Esc 取消</span></div>
   <div class="opt" data-show="rect ellipse">
     <label for="shapeMode">样式</label>
     <select id="shapeMode">
@@ -84,14 +102,17 @@
   </div>
   <div class="opt tip" data-show="marquee"><span>拖拽创建选区 · Shift+拖拽=加选 · Alt+拖拽=减选 · 拖入选区内部=移动选区 · 画笔/填充/形状/滤镜只作用于选区内</span></div>
   <div class="opt" data-show="scale">
-    <label>内容</label>
+    <label>变换</label>
     <span class="val" id="xformSize">—</span>
+    <button type="button" class="mini primary hidden" id="btnXformCommit" title="提交变换 (Enter)">✓ 提交</button>
+    <button type="button" class="mini hidden" id="btnXformCancel" title="取消变换 (Esc)">✕ 取消</button>
     <button type="button" class="mini" id="xf50" title="缩小到 50%">50%</button>
     <button type="button" class="mini" id="xf75" title="缩小到 75%">75%</button>
     <button type="button" class="mini" id="xf125" title="放大到 125%">125%</button>
     <button type="button" class="mini" id="xf200" title="放大到 200%">200%</button>
     <button type="button" class="mini" id="xfFit" title="等比缩放并居中铺满画布">适应画布</button>
   </div>
+  <div class="opt tip" data-show="scale"><span>拖角缩放 · 拖内容移动 · Ctrl+Shift+T 进入自由变换（连续缩放/旋转/平移，Enter 提交，Esc 取消，拖角外环旋转，Shift 旋转 15° 吸附 / 自由拉伸）</span></div>
 </section>
 
 <!-- ============ 主工作区 ============ -->
@@ -109,6 +130,9 @@
     <button type="button" class="tool" data-tool="scale"   title="缩放/变换 (S)：拖角等比缩放，Shift 自由拉伸，拖内容中间移动">⤢</button>
     <button type="button" class="tool" data-tool="picker"  title="吸管 (I)，点击取色">💧</button>
     <button type="button" class="tool" data-tool="marquee" title="选区 (U)：拖拽框选，Shift+拖拽=加选，Alt+拖拽=减选，拖入选区内部=移动选区，Esc 取消">⬚</button>
+    <button type="button" class="tool" data-tool="lasso"   title="套索 (L)：自由圈选，Shift=加选，Alt=减选">〰</button>
+    <button type="button" class="tool" data-tool="wand"    title="魔棒 (W)：按颜色取样建立选区，Shift=加选，Alt=减选">🪄</button>
+    <button type="button" class="tool" data-tool="crop"    title="裁剪 (C)：拖出裁剪区域，Enter 应用，Esc 取消">⛶</button>
     <button type="button" class="tool" data-tool="pan"     title="抓手/平移画布 (H)，拖动画布">✋</button>
   </nav>
 
@@ -127,6 +151,11 @@
     <section class="panel" id="layerpanel">
       <h2>图层</h2>
       <div id="layerlist"></div>
+      <div class="layer-blend">
+        <label for="layerBlend">混合</label>
+        <select id="layerBlend"></select>
+        <button type="button" id="btnLockAlpha" title="锁定透明像素：绘制/填充只作用于已有像素，透明区域受保护">▨ 锁透明</button>
+      </div>
       <div class="active-opacity">
         <label for="layerOpacity">不透明度</label>
         <input type="range" id="layerOpacity" min="0" max="100" value="100">
@@ -150,6 +179,12 @@
           <button type="button" id="btnOpenCurve" title="曲线调色当前图层">∿ 曲线</button>
         </div>
       </div>
+    </section>
+
+    <!-- 历史记录面板 -->
+    <section class="panel" id="historypanel">
+      <h2>历史记录</h2>
+      <div id="historylist"></div>
     </section>
 
   </aside>
@@ -237,6 +272,7 @@
 <script src="js/compositor.js"></script>
 <script src="js/tools.js"></script>
 <script src="js/layerpanel.js"></script>
+<script src="js/historypanel.js"></script>
 <script src="js/adjustpanel.js"></script>
 <script src="js/main.js"></script>
 </body>

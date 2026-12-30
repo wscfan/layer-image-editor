@@ -19,6 +19,7 @@
     layerSeq: 0,                  // 图层命名计数器
     toolOptions: {
       color: '#2563eb',
+      bgColor: '#ffffff', // 背景色（X 交换 / D 重置；Ctrl+Delete 填充用）
       size: 18,          // 画笔/橡皮大小（px）
       hardness: 0.8,     // 笔刷硬度 0~1
       opacity: 1,        // 工具不透明度 0~1
@@ -32,6 +33,7 @@
     maskEditId: null,    // 蒙版编辑目标（图层 id；null = 编辑图层像素）
     pan: { x: 0, y: 0 }, // 画布平移偏移（屏幕像素，相对居中位置）
     spacePan: false,     // 是否按住空格进入临时平移模式
+    wandContiguous: true, // 魔棒：只选取颜色相连区域（取消勾选 = 全图相似色）
     pristine: true,      // 文档是否未被编辑（首次导入图片时自适应画布尺寸）
   };
 
@@ -45,6 +47,7 @@
       this.visible = true;
       this.opacity = 1;                     // 图层不透明度 0~1
       this.blendMode = 'source-over';       // 混合模式（globalCompositeOperation）
+      this.lockAlpha = false;               // 锁定透明像素：绘制/填充只作用于已有像素
       this._pxv = 0;                        // 像素版本：像素变更时自增，供历史记录按层去重快照
       this.canvas = document.createElement('canvas');
       this.canvas.width = width;

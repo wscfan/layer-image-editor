@@ -6,14 +6,9 @@
 
   const els = {};
 
-  /* 画布屏幕矩形缓存：pointermove 中读取 getBoundingClientRect 会强制重排，
-     矩形只在画布尺寸 / 缩放 / 平移变化后失效。 */
-  let rectCache = null;
-  function stageRect() {
-    if (!rectCache && els.stage) rectCache = els.stage.getBoundingClientRect();
-    return rectCache;
-  }
-  function invalidateRect() { rectCache = null; }
+  /* 画布屏幕矩形不再缓存：任何 DOM 变化（选项栏显隐、状态栏文本、面板出现滚动条…）
+     都会移动画布，缓存曾两次造成指针映射的系统性偏差（-2px / 14px）。
+     空脏布局下 getBoundingClientRect 的读取开销可忽略，实时读取换取绝对可靠。 */
 
   /* ================= 蒙版 → alpha 转换与显示源缓存 ================= */
 
@@ -127,16 +122,7 @@
       els.stagewrap = document.getElementById('stagewrap');
       els.stageCtx = els.stage.getContext('2d');
       els.overlayCtx = els.overlay.getContext('2d');
-      // 画布区域的布局变化（切工具时选项栏高度变化、窗口缩放、侧栏出现滚动条等）
-      // 都会移动 stage 的屏幕矩形，必须让坐标缓存失效，否则 toDoc 产生几像素的系统偏差。
-      if (typeof ResizeObserver !== 'undefined') {
-        new ResizeObserver(invalidateRect).observe(els.area);
-      }
-      window.addEventListener('resize', invalidateRect);
     },
-
-    /** 强制下次 toDoc 重新读取屏幕矩形（每次指针按下时调用，保证手势起点精确） */
-    invalidateStageRect() { invalidateRect(); },
 
     /** 文档尺寸变化时，重设主画布与覆盖层画布 */
     resizeCanvas() {
@@ -145,7 +131,6 @@
       els.stage.height = d.height;
       els.overlay.width = d.width;
       els.overlay.height = d.height;
-      invalidateRect();
     },
 
     setZoom(z) {
@@ -174,7 +159,6 @@
       els.stage.style.height = (d.height * z) + 'px';
       els.overlay.style.width = els.stage.style.width;
       els.overlay.style.height = els.stage.style.height;
-      invalidateRect();
       this.applyPan();
       if (PL.updateStatus) PL.updateStatus();
       if (PL.tools && PL.tools.onZoomChanged) PL.tools.onZoomChanged();
@@ -186,7 +170,6 @@
       const p = PL.state.pan;
       els.stagewrap.style.transform =
         `translate(-50%, -50%) translate(${p.x}px, ${p.y}px)`;
-      invalidateRect();
     },
 
     /** 把缩放设为绝对值 z1，并保持屏幕坐标 (clientX, clientY) 下的画面点不动 */
@@ -259,9 +242,7 @@
 
     /** 屏幕事件坐标 → 文档坐标（与缩放无关，按比例换算） */
     toDoc(e) {
-      // 矩形缓存：高频 pointermove 中读取 getBoundingClientRect 会强制重排，
-      // 仅在画布尺寸/缩放/平移变化后失效。
-      const r = stageRect() || els.stage.getBoundingClientRect();
+      const r = els.stage.getBoundingClientRect();
       const d = PL.state.doc;
       return {
         x: (e.clientX - r.left) / r.width * d.width,

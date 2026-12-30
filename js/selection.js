@@ -127,6 +127,37 @@
       PL.compositor.clearOverlay();
     },
 
+    /** 用一张「区域蒙版画布」设置选区（套索/魔棒共用）；mode = replace | add | subtract */
+    setFromMaskCanvas(region, mode) {
+      const d = PL.state.doc;
+      if (!sel || mode === 'replace') sel = newSelCanvas();
+      const c = sel.ctx;
+      c.save();
+      c.globalCompositeOperation = mode === 'subtract' ? 'destination-out' : 'source-over';
+      c.drawImage(region, 0, 0);
+      c.restore();
+      this._bump();
+      if (!this.bounds()) { this.deselect(); return; }
+      PL.compositor.clearOverlay();
+    },
+
+    /** 套索：把多边形点列栅格化为选区 */
+    setFromPolygon(points, mode) {
+      if (!points || points.length < 3) return;
+      const d = PL.state.doc;
+      const region = document.createElement('canvas');
+      region.width = d.width;
+      region.height = d.height;
+      const rc = region.getContext('2d');
+      rc.fillStyle = '#ffffff';
+      rc.beginPath();
+      rc.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) rc.lineTo(points[i].x, points[i].y);
+      rc.closePath();
+      rc.fill();
+      this.setFromMaskCanvas(region, mode);
+    },
+
     selectAll() {
       const d = PL.state.doc;
       if (!sel) sel = newSelCanvas();

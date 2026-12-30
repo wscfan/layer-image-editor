@@ -190,6 +190,17 @@
       PL.refreshAll();
     },
 
+    /** 裁剪画布到给定矩形（内容平移到原点，不缩放） */
+    cropTo(rect) {
+      const x = Math.max(0, Math.round(rect.x));
+      const y = Math.max(0, Math.round(rect.y));
+      const w = Math.max(1, Math.min(S.doc.width - x, Math.round(rect.w)));
+      const h = Math.max(1, Math.min(S.doc.height - y, Math.round(rect.h)));
+      if (!w || !h) return;
+      if (PL.tools && PL.tools.onDocReset) PL.tools.onDocReset();
+      resizeDocument(w, h, 'keep', false, -x, -y, '裁剪画布');
+    },
+
     /** dir: +1 上移 / -1 下移 */
     moveLayer(dir) {
       const l = S.stack.getById(S.activeId);
@@ -238,6 +249,7 @@
     S.pristine = true;   // 新建文档属于「未编辑」状态：首张导入的图片可自适应画布尺寸
     PL.compositor.resizeCanvas();
     PL.compositor.fit();
+    if (PL.tools && PL.tools.onDocReset) PL.tools.onDocReset(); // 丢弃变换会话/裁剪框
     if (PL.selection) PL.selection.resetForDocChange(); // 文档已换，选区失效
     PL.history.reset(label || '新建文档');
     PL.adjust.reset(false);
@@ -247,12 +259,13 @@
   /**
    * 修改画布尺寸：所有图层按新尺寸重建（可等比缩放内容并居中）。
    * bg: 'keep' 保持 / 颜色值 / 'transparent'
+   * offX/offY：内容放置偏移（裁剪用；缺省 = 居中）
    */
-  function resizeDocument(width, height, bg, scaleContent) {
+  function resizeDocument(width, height, bg, scaleContent, offX, offY, label) {
     const old = S.doc;
     const s = scaleContent ? Math.min(width / old.width, height / old.height) : 1;
-    const dx = (width - old.width * s) / 2;
-    const dy = (height - old.height * s) / 2;
+    const dx = offX != null ? offX : (width - old.width * s) / 2;
+    const dy = offY != null ? offY : (height - old.height * s) / 2;
     const activeIdx = S.stack.indexOfId(S.activeId); // 记录当前层在栈中的位置（重建后 id 会变）
 
     const stack = new PL.LayerStack();
@@ -289,8 +302,9 @@
     S.activeId = kept ? kept.id : (stack.top ? stack.top.id : null);
     PL.compositor.resizeCanvas();
     PL.compositor.fit();
+    if (PL.tools && PL.tools.onDocReset) PL.tools.onDocReset(); // 丢弃变换会话/裁剪框
     if (PL.selection) PL.selection.resetForDocChange(); // 画布尺寸已变，选区失效
-    PL.history.commit('调整文档尺寸');
+    PL.history.commit(label || '调整文档尺寸');
     PL.refreshAll();
   }
 
@@ -354,6 +368,7 @@
   /* ================= 工具切换 ================= */
 
   function setTool(tool) {
+    if (PL.tools.commitXformIfSession) PL.tools.commitXformIfSession(); // 切工具前提交自由变换（PS 行为）
     if (PL.tools.commitTextIfEditing) PL.tools.commitTextIfEditing(); // 切工具前提交文字编辑
     S.tool = tool;
     document.querySelectorAll('#toolrail .tool').forEach(b =>
@@ -407,6 +422,7 @@
   PL.updateHistoryButtons = function () {
     document.getElementById('btnUndo').disabled = !PL.history.canUndo();
     document.getElementById('btnRedo').disabled = !PL.history.canRedo();
+    if (PL.historypanel && PL.historypanel.render) PL.historypanel.render(); // 历史面板跟随
   };
 
   /* ================= 快捷键 ================= */
@@ -432,16 +448,27 @@
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
 
-      // Esc：取消选区；框选 / 选区平移拖拽进行中也可随时中断
-      if (e.key === 'Escape' && (!PL.tools.drawing || PL.tools.marqueeDragging)) {
-        if (PL.selection.isActive()) PL.selection.deselect(); // 内部会终止选区拖拽
-        else PL.tools.cancelMarqueeDrag();
+      // Esc 优先级：自由变换会话 → 裁剪框 → 选区（框选/平移拖拽可中断）
+      if (e.key === 'Escape') {
+        if (PL.tools.sessionActive) { PL.tools.cancelXformIfSession(); return; }
+        if (PL.tools.cropPending && S.tool === 'crop') { PL.tools.cancelCrop(); return; }
+        if (!PL.tools.drawing || PL.tools.marqueeDragging) {
+          if (PL.selection.isActive()) PL.selection.deselect(); // 内部会终止选区拖拽
+          else PL.tools.cancelMarqueeDrag();
+          return;
+        }
         return;
       }
 
-      // 手势（笔画/变换/框选）进行中屏蔽其余全部快捷键：
+      // Enter：提交自由变换 / 应用裁剪
+      if (e.key === 'Enter') {
+        if (PL.tools.sessionActive) { PL.tools.commitXformIfSession(); return; }
+        if (PL.tools.cropPending && S.tool === 'crop') { PL.tools.applyCrop(); return; }
+      }
+
+      // 自由变换会话 / 手势进行中屏蔽其余全部快捷键：
       // 撤销/复制会重建图层数据，破坏进行中的操作（工具状态持有旧图层引用）
-      if (PL.tools.drawing) return;
+      if (PL.tools.drawing || PL.tools.sessionActive) return;
 
       if (mod && k === 'z') {
         e.preventDefault();
@@ -451,8 +478,17 @@
       if (mod && k === 'y') { e.preventDefault(); PL.history.redo(); return; }
       if (mod && k === 's') { e.preventDefault(); PL.project.saveFile(); return; }
       if (mod && k === 'd') { e.preventDefault(); PL.actions.duplicateLayer(); return; }
+      if (mod && k === 'j') { e.preventDefault(); PL.actions.duplicateLayer(); return; } // PS: Ctrl+J 复制图层
+      if (mod && e.shiftKey && k === 't') { e.preventDefault(); PL.tools.beginXformSession(); return; } // 自由变换
+      if (mod && k === 't') { e.preventDefault(); PL.tools.beginXformSession(); return; } // 浏览器可能保留 Ctrl+T，尽力而为
       if (mod && k === 'a') { e.preventDefault(); PL.selection.selectAll(); return; }
       if (mod && e.shiftKey && k === 'i') { e.preventDefault(); PL.selection.invert(); return; }
+      if (mod && (e.key === 'Delete' || e.key === 'Backspace')) {
+        // Ctrl+Delete = 用背景色填充选区/图层（PS 惯例）
+        e.preventDefault();
+        PL.tools.fillWithColor(S.toolOptions.bgColor);
+        return;
+      }
       if (mod) return;
 
       // 方向键微调当前图层（Shift = 10px；连续按键防抖合并为一次历史）
@@ -467,9 +503,43 @@
       const map = {
         b: 'brush', e: 'eraser', m: 'move', g: 'fill',
         r: 'rect', o: 'ellipse', t: 'text', i: 'picker', s: 'scale', h: 'pan',
-        u: 'marquee',
+        u: 'marquee', l: 'lasso', w: 'wand', c: 'crop',
       };
       if (map[k]) { setTool(map[k]); return; }
+
+      // X / D：交换、重置前/背景色（PS 惯例）
+      if (k === 'x' || k === 'd') {
+        const o = S.toolOptions;
+        if (k === 'x') {
+          const t = o.color;
+          o.color = o.bgColor;
+          o.bgColor = t;
+        } else {
+          o.color = '#000000';
+          o.bgColor = '#ffffff';
+        }
+        if (PL.dialogs && PL.dialogs.syncToolOptionsUI) PL.dialogs.syncToolOptionsUI();
+        return;
+      }
+
+      // 数字键：设置当前图层不透明度（1-9 = 10%-90%，0 = 100%，PS 惯例）
+      if (/^[0-9]$/.test(e.key)) {
+        const lay = S.stack.getById(S.activeId);
+        if (lay) {
+          lay.opacity = e.key === '0' ? 1 : Number(e.key) / 10;
+          PL.history.commit('图层不透明度');
+          PL.refreshAll();
+        }
+        return;
+      }
+
+      // Tab：隐藏/显示面板（PS 惯例）
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        document.getElementById('sidepanel').classList.toggle('hidden');
+        document.getElementById('optionsbar').classList.toggle('hidden');
+        return;
+      }
 
       if (e.key === '[' || e.key === ']') {
         const el = document.getElementById('brushSize');
@@ -493,6 +563,11 @@
         const l = S.stack.getById(S.activeId);
         if (!l) return;
         e.preventDefault();
+        if (e.altKey) {
+          // Alt+Delete = 用前景色填充选区/图层（PS 惯例）
+          PL.tools.fillWithColor(S.toolOptions.color);
+          return;
+        }
         if (l.mask && S.maskEditId === l.id) {
           // 蒙版编辑态：清空蒙版 = 全部显示（填白）
           l.maskCtx.fillStyle = '#ffffff';
@@ -621,6 +696,21 @@
     bind('toolOpacity', 'opacity', 'toolOpacityVal', v => v + '%');
     bind('fillTolerance', 'tolerance', 'fillToleranceVal');
     document.getElementById('brushColor').addEventListener('input', (e) => { o.color = e.target.value; });
+    document.getElementById('bgColor').addEventListener('input', (e) => { o.bgColor = e.target.value; });
+    document.getElementById('btnSwapColors').addEventListener('click', () => {
+      const t = o.color;
+      o.color = o.bgColor;
+      o.bgColor = t;
+      if (PL.dialogs && PL.dialogs.syncToolOptionsUI) PL.dialogs.syncToolOptionsUI();
+    });
+    document.getElementById('btnResetColors').addEventListener('click', () => {
+      o.color = '#000000';
+      o.bgColor = '#ffffff';
+      if (PL.dialogs && PL.dialogs.syncToolOptionsUI) PL.dialogs.syncToolOptionsUI();
+    });
+    document.getElementById('wandContiguous').addEventListener('change', (e) => {
+      S.wandContiguous = e.target.checked;
+    });
     document.getElementById('shapeMode').addEventListener('change', (e) => { o.shapeMode = e.target.value; });
     document.getElementById('strokeWidth').addEventListener('input', (e) => { o.strokeWidth = +e.target.value; });
     document.getElementById('fontSize').addEventListener('input', (e) => { o.fontSize = Math.max(8, +e.target.value || 48); });
@@ -674,6 +764,7 @@
     PL.compositor.init();
     PL.tools.init();
     PL.layerpanel.init();
+    PL.historypanel.init();
     PL.adjust.init();
     PL.curves.init();
     PL.selection.init();

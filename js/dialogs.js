@@ -37,6 +37,7 @@
       }
     };
     set('brushColor', o.color);
+    set('bgColor', o.bgColor);
     set('brushSize', o.size, 'brushSizeVal');
     set('brushHardness', Math.round(o.hardness * 100), 'brushHardnessVal', (v) => v + '%');
     set('toolOpacity', Math.round(o.opacity * 100), 'toolOpacityVal', (v) => v + '%');

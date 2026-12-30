@@ -27,6 +27,17 @@ button.primary { background: #2f6fed; border-color: #2f6fed; color: #fff; }
 button.primary:hover { background: #3d7cf5; }
 button.danger { color: #ff7b72; }
 
+/* 深色主题下默认滚动条几乎不可见，统一加清晰的细滚动条 */
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb {
+  background: #3c3e46;
+  border-radius: 5px;
+  border: 2px solid #222329;
+}
+::-webkit-scrollbar-thumb:hover { background: #4d505b; }
+::-webkit-scrollbar-corner { background: transparent; }
+
 input, select {
   font: inherit;
   color: #d8d9de;
@@ -137,8 +148,10 @@ label { color: #9a9ca3; }
 #layerlist {
   flex: 1 1 auto; overflow: auto; display: flex; flex-direction: column; gap: 2px;
   max-height: 190px; min-height: 60px;   /* 图层多时内部滚动，不挤占其它面板 */
+  overscroll-behavior: contain;          /* 滚到边界不带动整个侧栏 */
 }
 .lrow {
+  flex: 0 0 auto;   /* 图层多时不允许 flex 压缩，保证列表滚动而非压扁 */
   display: flex; align-items: center; gap: 8px;
   padding: 5px 6px; border-radius: 6px;
   border: 1px solid transparent; cursor: pointer; user-select: none;
@@ -170,6 +183,37 @@ label { color: #9a9ca3; }
 .active-opacity label { width: 52px; flex: none; }
 .active-opacity input[type="range"] { flex: 1; min-width: 0; }
 .active-opacity .val { color: #8b8d94; min-width: 34px; }
+
+/* 混合模式 + 锁定透明（PS 面板顶部样式） */
+.layer-blend {
+  border-top: 1px solid #33353c; padding-top: 8px; margin-top: 8px;
+  display: flex; align-items: center; gap: 8px;
+}
+.layer-blend label { width: 52px; flex: none; }
+.layer-blend select { flex: 1; min-width: 0; }
+.layer-blend button { flex: none; font-size: 12px; padding: 4px 8px; }
+.layer-blend button.active {
+  background: #2f6fed; border-color: #2f6fed; color: #fff;
+}
+
+/* 历史记录面板 */
+#historypanel { border-bottom: none; }
+#historylist {
+  position: relative;                    /* 子行 offsetTop 以列表为基准（滚动定位用） */
+  display: flex; flex-direction: column; gap: 2px;
+  max-height: 160px; min-height: 40px; overflow-y: auto;
+  overscroll-behavior: contain;          /* 历史列表滚到边界时不带动整个侧栏 */
+}
+.hrow {
+  flex: 0 0 auto;   /* 关键：overflow:hidden 会把 flex 最小尺寸变为 0，不禁止收缩时行会被压扁重叠而非滚动 */
+  padding: 4px 8px; border-radius: 6px; cursor: pointer;
+  font-size: 12px; color: #b9bbc2;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  user-select: none;
+}
+.hrow:hover { background: #2a2c32; }
+.hrow.active { background: #28324a; color: #fff; }
+.hrow.future { opacity: .45; }
 
 .layer-btns { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
 .layer-btns-top { display: flex; gap: 6px; }

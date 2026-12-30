@@ -15,14 +15,19 @@
     shape: null,   // 矩形 / 椭圆
     marquee: null, // 选区拖拽（矩形 / 椭圆框选）
     selMove: null, // 选区平移拖拽
+    lasso: null,   // 套索拖拽
+    crop: null,    // 裁剪框拖拽
     moveOp: null,  // 移动图层
     xform: null,   // 缩放 / 变换
+    session: null, // 自由变换会话中的单次手势
     pan: null,     // 画布平移（抓手工具）
   };
 
   const STAMP_SPACING_RATIO = 0.12;  // 印章间距 = 笔刷直径 × 该比例
 
-  let lastPos = null; // 最近指针位置（文档坐标），供覆盖层重绘（蚂蚁线 tick）使用
+  let lastPos = null;       // 最近指针位置（文档坐标），供覆盖层重绘（蚂蚁线 tick）使用
+  let xformSession = null;  // 自由变换会话（Ctrl+Shift+T）：{layer, base, maskBase, fx, fy, angle, dx, dy, startBox}
+  let cropRect = null;      // 已放置待应用的裁剪框 {x, y, w, h}
 
   /* 笔迹按选区裁剪用的离屏缓冲（复用，随文档尺寸重建） */
   let selBuf = null;
@@ -203,16 +208,23 @@
     c.globalAlpha = T.stroke.opacity;
     // 蒙版目标永远 source-over（橡皮在蒙版上画黑）；图层目标橡皮才用 destination-out
     c.globalCompositeOperation = (erase && !isMask) ? 'destination-out' : 'source-over';
-    if (PL.selection && PL.selection.isActive()) {
-      // 有选区：笔迹先按选区裁剪再合成，选区外的既有像素不受影响
+    const lockAlpha = !isMask && layer.lockAlpha;
+    if ((PL.selection && PL.selection.isActive()) || lockAlpha) {
+      // 选区裁剪 / 锁定透明：笔迹先在缓冲里完成遮罩再合成，既有像素不受影响
       const sb = strokeSelBuf(layer.width, layer.height);
       sb.ctx.save();
       sb.ctx.globalAlpha = 1;
       sb.ctx.globalCompositeOperation = 'source-over';
       sb.ctx.clearRect(0, 0, layer.width, layer.height);
       sb.ctx.drawImage(buf, 0, 0);
-      sb.ctx.globalCompositeOperation = 'destination-in';
-      sb.ctx.drawImage(PL.selection.canvas(), 0, 0);
+      if (lockAlpha) {
+        sb.ctx.globalCompositeOperation = 'destination-in';
+        sb.ctx.drawImage(base, 0, 0); // 只保留原有像素覆盖到的区域
+      }
+      if (PL.selection && PL.selection.isActive()) {
+        sb.ctx.globalCompositeOperation = 'destination-in';
+        sb.ctx.drawImage(PL.selection.canvas(), 0, 0);
+      }
       sb.ctx.restore();
       c.drawImage(sb.canvas, 0, 0);
     } else {
@@ -374,14 +386,20 @@
     PL.compositor.clearOverlay();
     if (PL.state.spacePan || T.pan) return;
     if (T.stroke) { if (lastPos) drawBrushCursor(lastPos); return; }
+    if (T.session || xformSession) { drawSessionUI(); return; }
     if (T.shape) { drawShapePreview(); return; }
     if (T.marquee) { drawMarqueePreview(); return; }
+    if (T.lasso) { drawLassoPreview(); return; }
+    if (T.crop) { drawCropPreview(); return; }
+    if (cropRect && PL.state.tool === 'crop') { drawCropUI(cropRect); return; }
     if (T.selMove) return; // 蚂蚁线带平移偏移，clearOverlay 已画
     if (T.xform) { drawXformUI(refreshBBox()); return; }
     if (PL.state.tool === 'brush' || PL.state.tool === 'eraser') {
       if (lastPos && !PL.state.spacePan) drawBrushCursor(lastPos);
     } else if (PL.state.tool === 'scale') {
       drawXformUI(refreshBBox());
+    } else if (PL.state.tool === 'crop' && cropRect) {
+      drawCropUI(cropRect);
     }
   }
 
@@ -392,6 +410,394 @@
     T.selMove = null;
     T.drawing = false;
     PL.compositor.clearOverlay();
+  }
+
+  /* ================= 套索（自由圈选） ================= */
+
+  function drawLassoPreview() {
+    const ctx = PL.compositor.overlayCtx();
+    PL.compositor.clearOverlay();
+    const m = T.lasso;
+    if (!m || m.pts.length < 2) return;
+    const z = PL.state.zoom;
+    const d = PL.state.doc;
+    ctx.save();
+    // 选区外压暗：整幅 dim，再按多边形挖空
+    ctx.fillStyle = 'rgba(0,0,0,.35)';
+    ctx.fillRect(0, 0, d.width, d.height);
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillStyle = '#fff';
+    ctx.beginPath();
+    ctx.moveTo(m.pts[0].x, m.pts[0].y);
+    for (let i = 1; i < m.pts.length; i++) ctx.lineTo(m.pts[i].x, m.pts[i].y);
+    if (!m.open) ctx.closePath();
+    ctx.fill();
+    // 路径虚线
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = Math.max(1, 1.2 / z);
+    ctx.setLineDash([4 / z, 4 / z]);
+    ctx.beginPath();
+    ctx.moveTo(m.pts[0].x, m.pts[0].y);
+    for (let i = 1; i < m.pts.length; i++) ctx.lineTo(m.pts[i].x, m.pts[i].y);
+    if (!m.open) ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /* ================= 魔棒（按颜色取样选区） ================= */
+
+  /**
+   * 取样选区：返回 rgba(255,255,255,255) 的区域蒙版画布。
+   * contiguous=true 时从种子点泛洪（与油漆桶同算法），false 时全图匹配相似色。
+   */
+  function wandRegion(srcCanvas, w, h, p, tol, contiguous) {
+    const region = document.createElement('canvas');
+    region.width = w;
+    region.height = h;
+    const rc = region.getContext('2d', { willReadFrequently: true });
+    const sx = Math.floor(p.x), sy = Math.floor(p.y);
+    if (sx < 0 || sy < 0 || sx >= w || sy >= h) return region;
+    const sc = srcCanvas.getContext('2d');
+    const d = sc.getImageData(0, 0, w, h).data;
+    const si = (sy * w + sx) * 4;
+    const tr = d[si], tg = d[si + 1], tb = d[si + 2], ta = d[si + 3];
+    const match = (i) => Math.abs(d[i] - tr) <= tol && Math.abs(d[i + 1] - tg) <= tol &&
+      Math.abs(d[i + 2] - tb) <= tol && Math.abs(d[i + 3] - ta) <= tol;
+    const mask = new Uint8Array(w * h);
+    if (contiguous) {
+      const stack = [sy * w + sx];
+      while (stack.length) {
+        const pi = stack.pop();
+        if (mask[pi]) continue;
+        const i = pi * 4;
+        if (!match(i)) continue;
+        mask[pi] = 1;
+        const x = pi % w, y = (pi / w) | 0;
+        if (x > 0) stack.push(pi - 1);
+        if (x < w - 1) stack.push(pi + 1);
+        if (y > 0) stack.push(pi - w);
+        if (y < h - 1) stack.push(pi + w);
+      }
+    } else {
+      for (let pi = 0; pi < mask.length; pi++) {
+        if (match(pi * 4)) mask[pi] = 1;
+      }
+    }
+    const img = rc.createImageData(w, h);
+    for (let pi = 0; pi < mask.length; pi++) {
+      if (mask[pi]) {
+        const i = pi * 4;
+        img.data[i] = img.data[i + 1] = img.data[i + 2] = 255;
+        img.data[i + 3] = 255;
+      }
+    }
+    rc.putImageData(img, 0, 0);
+    return region;
+  }
+
+  /* ================= 裁剪工具 ================= */
+
+  function updateCropLabel(r) {
+    const el = document.getElementById('cropSize');
+    if (el) el.textContent = r ? `${Math.round(r.w)} × ${Math.round(r.h)} px` : '—';
+  }
+
+  /** 在覆盖层上画裁剪 UI：区域外压暗 + 三分线 + 虚线边框 + 尺寸 */
+  function drawCropUI(r) {
+    const ctx = PL.compositor.overlayCtx();
+    PL.compositor.clearOverlay();
+    updateCropLabel(r);
+    if (!r) return;
+    const z = PL.state.zoom;
+    const d = PL.state.doc;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0,0,0,.5)';
+    ctx.fillRect(0, 0, d.width, d.height);
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.fillRect(r.x, r.y, r.w, r.h);
+    ctx.globalCompositeOperation = 'source-over';
+    // 三分构图线
+    ctx.strokeStyle = 'rgba(255,255,255,.28)';
+    ctx.lineWidth = Math.max(1, 1 / z);
+    ctx.beginPath();
+    for (let i = 1; i <= 2; i++) {
+      ctx.moveTo(r.x + (r.w * i) / 3, r.y);
+      ctx.lineTo(r.x + (r.w * i) / 3, r.y + r.h);
+      ctx.moveTo(r.x, r.y + (r.h * i) / 3);
+      ctx.lineTo(r.x + r.w, r.y + (r.h * i) / 3);
+    }
+    ctx.stroke();
+    // 边框
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = Math.max(1, 1.4 / z);
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+    // 尺寸提示
+    ctx.font = `${12 / z}px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = 'rgba(0,0,0,.8)';
+    ctx.shadowBlur = 2 / z;
+    ctx.fillText(`${Math.round(r.w)} × ${Math.round(r.h)}`, r.x, Math.max(14 / z, r.y - 6 / z));
+    ctx.restore();
+  }
+
+  function drawCropPreview() {
+    const c = T.crop;
+    drawCropUI(shapeRect(c.start, c.cur, c.shift));
+  }
+
+  function applyCrop() {
+    if (!cropRect) return;
+    const r = cropRect;
+    cropRect = null;
+    updateCropLabel(null);
+    PL.compositor.clearOverlay();
+    PL.actions.cropTo(r);
+  }
+
+  function cancelCrop() {
+    if (!cropRect) return;
+    cropRect = null;
+    updateCropLabel(null);
+    PL.compositor.clearOverlay();
+  }
+
+  /* ================= 自由变换会话（Ctrl+Shift+T） =================
+     PS 式变换模式：进入后可连续缩放（拖角）/ 旋转（拖角外环）/ 平移（拖内部），
+     全部以内容中心为锚累积；Enter 或 ✓ 提交为一条历史，Esc 或 ✕ 还原。 */
+
+  function sessionCenter(s) {
+    return {
+      x: s.startBox.x + s.startBox.w / 2 + s.dx,
+      y: s.startBox.y + s.startBox.h / 2 + s.dy,
+    };
+  }
+
+  /** 把指针位置逆变换回未旋转/未缩放的本地坐标（手柄命中检测用） */
+  function sessionLocalPoint(p, s) {
+    const c = sessionCenter(s);
+    let x = p.x - c.x, y = p.y - c.y;
+    const cos = Math.cos(-s.angle), sin = Math.sin(-s.angle);
+    const rx = x * cos - y * sin, ry = x * sin + y * cos;
+    return {
+      x: rx / s.fx + s.startBox.x + s.startBox.w / 2,
+      y: ry / s.fy + s.startBox.y + s.startBox.h / 2,
+    };
+  }
+
+  /** 变换后的四角屏幕位置（会话 UI / 旋转环命中用） */
+  function sessionCorners(s) {
+    const c = sessionCenter(s);
+    const cos = Math.cos(s.angle), sin = Math.sin(s.angle);
+    return HANDLE_KEYS.map(k => {
+      const p = cornerOf(s.startBox, k);
+      const lx = (p.x - s.startBox.x - s.startBox.w / 2) * s.fx;
+      const ly = (p.y - s.startBox.y - s.startBox.h / 2) * s.fy;
+      return { x: c.x + lx * cos - ly * sin, y: c.y + lx * sin + ly * cos, key: k };
+    });
+  }
+
+  function beginXformSession() {
+    const l = activeLayer();
+    if (!l) return;
+    const box = refreshBBox(true);
+    if (!box) return;
+    commitXformIfSession(); // 已有会话先提交
+    PL.bakeIfText(l);       // 会话内文字固化为像素（旋转无法用文字数据表达）
+    xformSession = {
+      layer: l,
+      base: l.clonePixels(),
+      maskBase: l.mask ? l.cloneMask() : null,
+      startBox: box,
+      fx: 1, fy: 1, angle: 0, dx: 0, dy: 0,
+    };
+    drawSessionUI();
+    updateXformButtons();
+  }
+
+  /** 把会话参数（绕内容中心累积）应用到图层与蒙版 */
+  function sessionApply() {
+    const s = xformSession;
+    if (!s) return;
+    const c0x = s.startBox.x + s.startBox.w / 2;
+    const c0y = s.startBox.y + s.startBox.h / 2;
+    const apply = (ctx, src) => {
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.clearRect(0, 0, s.layer.width, s.layer.height);
+      ctx.translate(c0x + s.dx, c0y + s.dy);
+      ctx.rotate(s.angle);
+      ctx.scale(s.fx, s.fy);
+      ctx.translate(-c0x, -c0y);
+      ctx.drawImage(src, 0, 0);
+      ctx.restore();
+    };
+    apply(s.layer.ctx, s.base);
+    s.layer.markDirty();
+    if (s.maskBase && s.layer.mask) {
+      apply(s.layer.maskCtx, s.maskBase);
+      s.layer.markMaskDirty();
+    }
+    PL.render();
+  }
+
+  function commitXformIfSession() {
+    const s = xformSession;
+    if (!s) return;
+    xformSession = null;
+    T.session = null;
+    T.drawing = false;
+    updateXformButtons();
+    if (s.fx === 1 && s.fy === 1 && s.angle === 0 && !s.dx && !s.dy) {
+      PL.compositor.clearOverlay(); // 无实际变化：静默退出
+      return;
+    }
+    PL.compositor.clearOverlay();
+    PL.history.commit('自由变换');
+    PL.refreshAll();
+  }
+
+  function cancelXformIfSession() {
+    const s = xformSession;
+    if (!s) return;
+    xformSession = null;
+    T.session = null;
+    T.drawing = false;
+    updateXformButtons();
+    // 还原 base
+    const l = s.layer;
+    l.ctx.save();
+    l.ctx.globalAlpha = 1;
+    l.ctx.globalCompositeOperation = 'source-over';
+    l.ctx.clearRect(0, 0, l.width, l.height);
+    l.ctx.drawImage(s.base, 0, 0);
+    l.ctx.restore();
+    l.markDirty();
+    if (s.maskBase && l.mask) {
+      l.maskCtx.save();
+      l.maskCtx.globalAlpha = 1;
+      l.maskCtx.globalCompositeOperation = 'source-over';
+      l.maskCtx.clearRect(0, 0, l.width, l.height);
+      l.maskCtx.drawImage(s.maskBase, 0, 0);
+      l.maskCtx.restore();
+      l.markMaskDirty();
+    }
+    PL.compositor.clearOverlay();
+    PL.render();
+  }
+
+  function updateXformButtons() {
+    const commit = document.getElementById('btnXformCommit');
+    const cancel = document.getElementById('btnXformCancel');
+    if (commit) commit.classList.toggle('hidden', !xformSession);
+    if (cancel) cancel.classList.toggle('hidden', !xformSession);
+  }
+
+  function drawSessionUI() {
+    const s = xformSession;
+    if (!s) return;
+    const ctx = PL.compositor.overlayCtx();
+    PL.compositor.clearOverlay();
+    const corners = sessionCorners(s);
+    const z = PL.state.zoom;
+    ctx.save();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = Math.max(1, 1.2 / z);
+    ctx.setLineDash([6 / z, 4 / z]);
+    ctx.beginPath();
+    corners.forEach((c, i) => (i ? ctx.lineTo(c.x, c.y) : ctx.moveTo(c.x, c.y)));
+    ctx.closePath();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.lineWidth = 1 / z;
+    const hs = 9 / z;
+    for (const c of corners) {
+      ctx.fillStyle = '#ffffff';
+      ctx.strokeStyle = '#000000';
+      ctx.fillRect(c.x - hs / 2, c.y - hs / 2, hs, hs);
+      ctx.strokeRect(c.x - hs / 2, c.y - hs / 2, hs, hs);
+    }
+    // 尺寸 + 角度提示
+    const top = corners.reduce((a, b) => (b.y < a.y ? b : a), corners[0]);
+    const deg = Math.round((s.angle * 180) / Math.PI);
+    ctx.font = `${12 / z}px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif`;
+    ctx.fillStyle = '#ffffff';
+    ctx.shadowColor = 'rgba(0,0,0,.8)';
+    ctx.shadowBlur = 2 / z;
+    ctx.fillText(
+      `${Math.round(s.startBox.w * s.fx)} × ${Math.round(s.startBox.h * s.fy)}${deg ? ' · ' + deg + '°' : ''}`,
+      top.x, Math.max(14 / z, top.y - 8 / z));
+    ctx.restore();
+  }
+
+  /** 会话中的手势开始：type = scale | rotate | move */
+  function sessionGestureStart(type, p, handle) {
+    const s = xformSession;
+    T.session = {
+      type, handle,
+      start: p,
+      snap: { fx: s.fx, fy: s.fy, angle: s.angle, dx: s.dx, dy: s.dy },
+    };
+    T.drawing = true;
+  }
+
+  function sessionGestureMove(p, shift) {
+    const s = xformSession;
+    const g = T.session;
+    if (!s || !g) return;
+    const c = sessionCenter(s);
+    if (g.type === 'move') {
+      s.dx = g.snap.dx + (p.x - g.start.x);
+      s.dy = g.snap.dy + (p.y - g.start.y);
+    } else if (g.type === 'scale') {
+      // 以当前中心为锚：与手势起点相比的距离比例（Shift = 自由拉伸）
+      const r0 = Math.max(1e-6, Math.hypot(g.start.x - c.x, g.start.y - c.y));
+      const f = Math.hypot(p.x - c.x, p.y - c.y) / r0;
+      const minF = 1 / Math.max(s.startBox.w, s.startBox.h);
+      if (shift) {
+        s.fx = Math.max(minF, g.snap.fx * (Math.abs(p.x - c.x) / Math.max(1e-6, Math.abs(g.start.x - c.x))));
+        s.fy = Math.max(minF, g.snap.fy * (Math.abs(p.y - c.y) / Math.max(1e-6, Math.abs(g.start.y - c.y))));
+      } else {
+        s.fx = s.fy = Math.max(minF, g.snap.fx * f);
+      }
+    } else if (g.type === 'rotate') {
+      const a0 = Math.atan2(g.start.y - c.y, g.start.x - c.x);
+      let delta = Math.atan2(p.y - c.y, p.x - c.x) - a0;
+      if (shift) delta = Math.round(delta / (Math.PI / 12)) * (Math.PI / 12); // 15° 吸附
+      s.angle = g.snap.angle + delta;
+    }
+    sessionApply();
+    drawSessionUI();
+  }
+
+  function fillWithColor(color) {
+    const l = activeLayer();
+    if (!l) return;
+    PL.bakeIfText(l);
+    const tmp = document.createElement('canvas');
+    tmp.width = l.width;
+    tmp.height = l.height;
+    const tc = tmp.getContext('2d');
+    tc.fillStyle = color;
+    tc.fillRect(0, 0, l.width, l.height);
+    if (l.lockAlpha) {
+      tc.globalCompositeOperation = 'destination-in';
+      tc.drawImage(l.canvas, 0, 0);
+    }
+    if (PL.selection && PL.selection.isActive()) {
+      tc.globalCompositeOperation = 'destination-in';
+      tc.drawImage(PL.selection.canvas(), 0, 0);
+    }
+    const c = l.ctx;
+    c.save();
+    c.globalAlpha = 1;
+    c.globalCompositeOperation = 'source-over';
+    c.drawImage(tmp, 0, 0);
+    c.restore();
+    l.markDirty();
+    PL.history.commit('填充颜色');
+    PL.refreshAll();
   }
 
   function commitShape() {
@@ -415,8 +821,9 @@
       else ctx.fill();
     };
     const hasSel = PL.selection && PL.selection.isActive();
-    if (hasSel) {
-      // 有选区：形状画进临时画布，按选区裁剪后合成（不影响选区外像素）
+    const lockAlpha = !tgt.isMask && layer.lockAlpha;
+    if (hasSel || lockAlpha) {
+      // 有选区/锁定透明：形状画进临时画布，先按原像素 alpha、再按选区裁剪后合成
       const tmp = document.createElement('canvas');
       tmp.width = layer.width;
       tmp.height = layer.height;
@@ -427,8 +834,14 @@
       tc.lineWidth = o.strokeWidth;
       drawShape(tc);
       tc.globalAlpha = 1;
-      tc.globalCompositeOperation = 'destination-in';
-      tc.drawImage(PL.selection.canvas(), 0, 0);
+      if (lockAlpha) {
+        tc.globalCompositeOperation = 'destination-in';
+        tc.drawImage(layer.canvas, 0, 0); // 此时 layer.canvas 仍是形状绘制前的原像素
+      }
+      if (hasSel) {
+        tc.globalCompositeOperation = 'destination-in';
+        tc.drawImage(PL.selection.canvas(), 0, 0);
+      }
       c.save();
       c.globalAlpha = 1;
       c.globalCompositeOperation = 'source-over';
@@ -589,8 +1002,8 @@
   /**
    * @returns {boolean} 是否实际修改了像素（未修改则不入撤销历史）
    */
-  /** 泛洪填充（可直接作用于任意 ctx，供图层与蒙版共用；selBits 限制只在选区内扩散） */
-  function floodFillOn(ctx, w, h, p, colorHex, tol, selBits) {
+  /** 泛洪填充（可直接作用于任意 ctx，供图层与蒙版共用；selBits 限制选区，lockAlpha 保护透明像素） */
+  function floodFillOn(ctx, w, h, p, colorHex, tol, selBits, lockAlpha) {
     const sx = Math.floor(p.x), sy = Math.floor(p.y);
     if (sx < 0 || sy < 0 || sx >= w || sy >= h) return false;
     const [fr, fg, fb] = hexToRgb(colorHex);
@@ -599,6 +1012,10 @@
     const si = (sy * w + sx) * 4;
     const tr = d[si], tg = d[si + 1], tb = d[si + 2], ta = d[si + 3];
     if (tr === fr && tg === fg && tb === fb && ta === 255) return false;
+    // 锁定透明：先存原始像素（RGBA），填充后把原本透明的像素还原
+    const orig32 = lockAlpha
+      ? new Uint32Array(new Uint8ClampedArray(d).buffer)
+      : null;
     const visited = new Uint8Array(w * h);
     const stack = [sy * w + sx];
     const allowed = (pi) => !selBits || selBits[pi] === 1;
@@ -617,6 +1034,15 @@
       if (y > 0) stack.push(pi - w);
       if (y < h - 1) stack.push(pi + w);
     }
+    if (orig32) {
+      for (let pi = 0; pi < visited.length; pi++) {
+        if (visited[pi] && orig32[pi] >>> 24 === 0) { // 原本 alpha=0 → 还原
+          const i = pi * 4;
+          const o = orig32[pi];
+          d[i] = o & 255; d[i + 1] = (o >>> 8) & 255; d[i + 2] = (o >>> 16) & 255; d[i + 3] = 0;
+        }
+      }
+    }
     ctx.putImageData(img, 0, 0);
     return true;
   }
@@ -627,7 +1053,8 @@
     if (!tgt.isMask) PL.bakeIfText(layer);
     const color = tgt.isMask ? grayHex(o.color) : o.color;
     const selBits = (PL.selection && PL.selection.isActive()) ? PL.selection.bits() : null;
-    if (!floodFillOn(tgt.ctx, layer.width, layer.height, p, color, o.tolerance, selBits)) return false;
+    const lock = !tgt.isMask && layer.lockAlpha;
+    if (!floodFillOn(tgt.ctx, layer.width, layer.height, p, color, o.tolerance, selBits, lock)) return false;
     if (tgt.isMask) layer.markMaskDirty();
     else layer.markDirty();
     return true;
@@ -791,17 +1218,23 @@
     }
   }
 
-  /** 从合成结果取色 */
-  function pickColor(p) {
+  /** 从合成结果取色（toBg=true 取到背景色，Alt+吸管） */
+  function pickColor(p, toBg) {
     PL.compositor.renderSync(); // 取色必须读当前合成结果：立即刷新（并清掉未执行的 rAF）
     const stage = PL.compositor.stage();
     const x = Math.floor(p.x), y = Math.floor(p.y);
     if (x < 0 || y < 0 || x >= stage.width || y >= stage.height) return;
     const d = stage.getContext('2d').getImageData(x, y, 1, 1).data;
     const hex = '#' + [d[0], d[1], d[2]].map(v => v.toString(16).padStart(2, '0')).join('');
-    PL.state.toolOptions.color = hex;
-    const el = document.getElementById('brushColor');
-    if (el) el.value = hex;
+    if (toBg) {
+      PL.state.toolOptions.bgColor = hex;
+      const bgEl = document.getElementById('bgColor');
+      if (bgEl) bgEl.value = hex;
+    } else {
+      PL.state.toolOptions.color = hex;
+      const el = document.getElementById('brushColor');
+      if (el) el.value = hex;
+    }
   }
 
   /* ================= 笔刷光标预览 ================= */
@@ -829,8 +1262,6 @@
   function onPointerDown(e) {
     if (e.button !== 0) return;
     e.preventDefault();
-    // 手势起点强制重读屏幕矩形：布局可能在悬停期间变化（ResizeObserver 只覆盖部分场景）
-    PL.compositor.invalidateStageRect();
     const s = PL.state;
     const p = PL.compositor.toDoc(e);
     const tool = s.tool;
@@ -843,7 +1274,66 @@
       return;
     }
 
-    if (tool === 'picker') { pickColor(p); return; }
+    // 自由变换会话中：所有指针操作都是变换（PS 行为），与当前工具无关
+    if (xformSession) {
+      const s2 = xformSession;
+      const corners = sessionCorners(s2);
+      const local = sessionLocalPoint(p, s2);
+      const handle = hitHandle(local, s2.startBox);
+      const hr = 10 / PL.state.zoom;         // 手柄半径（屏幕 10px）
+      const rr = 30 / PL.state.zoom;         // 旋转环外半径
+      if (handle) {
+        sessionGestureStart('scale', p, handle);
+      } else {
+        // 命中测试：框内 = 平移；角附近的环带 = 旋转
+        let nearCorner = null, dist = Infinity;
+        for (const c of corners) {
+          const dd = Math.hypot(p.x - c.x, p.y - c.y);
+          if (dd < dist) { dist = dd; nearCorner = c; }
+        }
+        const inside = local.x >= s2.startBox.x && local.x <= s2.startBox.x + s2.startBox.w &&
+          local.y >= s2.startBox.y && local.y <= s2.startBox.y + s2.startBox.h;
+        if (!inside && nearCorner && dist > hr && dist <= rr) sessionGestureStart('rotate', p, nearCorner.key);
+        else if (inside) sessionGestureStart('move', p, null);
+        else return;
+      }
+      e.target.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    if (tool === 'picker') { pickColor(p, e.altKey); return; }
+
+    if (tool === 'lasso') {
+      T.lasso = {
+        pts: [p],
+        open: true,
+        mode: e.shiftKey ? 'add' : e.altKey ? 'subtract' : 'replace',
+      };
+      T.drawing = true;
+      e.target.setPointerCapture(e.pointerId);
+      drawLassoPreview();
+      return;
+    }
+
+    if (tool === 'wand') {
+      const layer = activeLayer();
+      if (!layer) return;
+      const mode = e.shiftKey ? 'add' : e.altKey ? 'subtract' : 'replace';
+      const region = wandRegion(
+        PL.compositor.displayCanvas(layer), layer.width, layer.height, p,
+        s.toolOptions.tolerance, s.wandContiguous !== false);
+      PL.selection.setFromMaskCanvas(region, mode);
+      return;
+    }
+
+    if (tool === 'crop') {
+      T.crop = { start: p, cur: p, shift: e.shiftKey };
+      cropRect = null;
+      T.drawing = true;
+      e.target.setPointerCapture(e.pointerId);
+      drawCropPreview();
+      return;
+    }
 
     if (tool === 'marquee') {
       const add = e.shiftKey, sub = e.altKey;
@@ -954,6 +1444,32 @@
     }
 
     if (!T.drawing) {
+      if (xformSession) {
+        // 会话悬停：按位置切换光标（手柄=缩放 / 框内=平移 / 角外环=旋转）
+        const s2 = xformSession;
+        const corners = sessionCorners(s2);
+        const local = sessionLocalPoint(p, s2);
+        const handle = hitHandle(local, s2.startBox);
+        const hr = 10 / s.zoom, rr = 30 / s.zoom;
+        const st = PL.compositor.stage();
+        if (handle) st.style.cursor = resizeCursors[handle];
+        else {
+          const inside = local.x >= s2.startBox.x && local.x <= s2.startBox.x + s2.startBox.w &&
+            local.y >= s2.startBox.y && local.y <= s2.startBox.y + s2.startBox.h;
+          if (inside) st.style.cursor = 'move';
+          else {
+            let nearCorner = false;
+            for (const c of corners) {
+              const dd = Math.hypot(p.x - c.x, p.y - c.y);
+              if (dd > hr && dd <= rr) { nearCorner = true; break; }
+            }
+            st.style.cursor = nearCorner ? 'grab' : 'default';
+          }
+        }
+        drawSessionUI();
+        return;
+      }
+      if (s.tool === 'crop' && cropRect) { drawCropUI(cropRect); return; }
       if (s.tool === 'brush' || s.tool === 'eraser') {
         if (!s.spacePan) drawBrushCursor(p); // 空格平移中不显示笔刷光圈
       } else if (s.tool === 'scale') {
@@ -977,6 +1493,16 @@
     if (T.stroke) {
       moveStroke(p);
       drawBrushCursor(p);
+    } else if (T.session) {
+      sessionGestureMove(p, e.shiftKey);
+    } else if (T.lasso) {
+      const last = T.lasso.pts[T.lasso.pts.length - 1];
+      if (Math.hypot(p.x - last.x, p.y - last.y) > 1.5 / s.zoom) T.lasso.pts.push(p);
+      drawLassoPreview();
+    } else if (T.crop) {
+      T.crop.cur = p;
+      T.crop.shift = e.shiftKey;
+      drawCropPreview();
     } else if (T.marquee) {
       T.marquee.cur = p;
       T.marquee.shift = e.shiftKey;
@@ -1052,6 +1578,34 @@
     }
     if (T.stroke) {
       endStroke();
+    } else if (T.session) {
+      T.session = null;    // 手势结束但会话继续（PS 行为：等 Enter/Esc/换工具）
+      T.drawing = false;
+    } else if (T.lasso) {
+      const m = T.lasso;
+      T.lasso = null;
+      T.drawing = false;
+      PL.compositor.clearOverlay();
+      m.open = false;
+      if (m.pts.length >= 3) PL.selection.setFromPolygon(m.pts, m.mode);
+    } else if (T.crop) {
+      const c = T.crop;
+      T.crop = null;
+      T.drawing = false;
+      const r = shapeRect(c.start, c.cur, c.shift);
+      const d = PL.state.doc;
+      // 钳制到文档范围且面积有效才保留裁剪框
+      const x = Math.max(0, Math.min(d.width - 1, r.x));
+      const y = Math.max(0, Math.min(d.height - 1, r.y));
+      const w = Math.min(r.w, d.width - x);
+      const h = Math.min(r.h, d.height - y);
+      if (w >= 1 && h >= 1) {
+        cropRect = { x, y, w, h };
+        drawCropUI(cropRect);
+      } else {
+        PL.compositor.clearOverlay();
+        updateCropLabel(null);
+      }
     } else if (T.marquee) {
       const m = T.marquee;
       T.marquee = null;
@@ -1104,6 +1658,54 @@
     /** 是否正在框选 / 平移选区（Esc 中断选区拖拽时使用） */
     get marqueeDragging() { return !!(T.marquee || T.selMove); },
 
+    /** 是否处于自由变换会话（快捷键守卫 / Enter 提交 / Esc 取消） */
+    get sessionActive() { return !!xformSession; },
+
+    /** 当前会话手势类型（诊断/测试用） */
+    get sessionGesture() { return T.session ? T.session.type : null; },
+
+    /** 会话参数快照（诊断/测试用） */
+    get sessionDebug() {
+      return xformSession ? {
+        startBox: { ...xformSession.startBox },
+        fx: xformSession.fx, fy: xformSession.fy,
+        angle: xformSession.angle, dx: xformSession.dx, dy: xformSession.dy,
+      } : null;
+    },
+
+    /** 是否有待应用的裁剪框 */
+    get cropPending() { return !!cropRect; },
+
+    /** Ctrl+Shift+T：进入自由变换会话 */
+    beginXformSession,
+
+    /** Enter / 换工具 / 撤销前：提交会话为一条历史 */
+    commitXformIfSession,
+
+    /** Esc / 文档重建前：还原 base 并退出会话 */
+    cancelXformIfSession,
+
+    /** 裁剪：应用 / 取消当前裁剪框 */
+    applyCrop,
+    cancelCrop,
+
+    /** 文档被重建（新建/改尺寸/打开工程）时丢弃会话与裁剪框 */
+    onDocReset() {
+      if (xformSession) {
+        xformSession = null;
+        T.session = null;
+        T.drawing = false;
+        updateXformButtons();
+      }
+      cropRect = null;
+      updateCropLabel(null);
+      T.lasso = null;
+      T.crop = null;
+    },
+
+    /** Alt+Delete / Ctrl+Delete：按选区与锁定透明规则快速填充前/背景色 */
+    fillWithColor,
+
     /** 供工程文件加载时重建文字命中框 */
     measureTextBox,
 
@@ -1116,6 +1718,7 @@
     /** 切换到某工具时由 main.setTool 调用 */
     activate(tool) {
       if (tool === 'scale') drawXformUI(refreshBBox(true));
+      if (tool === 'crop' && cropRect) drawCropUI(cropRect);
     },
 
     /** 文档/图层变化（提交、撤销等）后由 refreshAll 调用 */
@@ -1146,8 +1749,9 @@
       if (T.textEdit) closeTextEditor(false);
     },
 
-    /** 数值缩放当前图层内容（关于内容中心，立即生效） */
+    /** 数值缩放当前图层内容（关于内容中心，立即生效；自由变换会话期间禁用） */
     scaleContent(f) {
+      if (xformSession) return;
       const l = activeLayer();
       if (!l) return;
       const box = refreshBBox(true);
@@ -1168,8 +1772,9 @@
       PL.refreshAll();
     },
 
-    /** 等比缩放内容并居中铺满画布 */
+    /** 等比缩放内容并居中铺满画布（自由变换会话期间禁用） */
     fitContent() {
+      if (xformSession) return;
       const l = activeLayer();
       if (!l) return;
       const box = refreshBBox(true);
@@ -1197,6 +1802,15 @@
 
     init() {
       const stage = PL.compositor.stage();
+      // 裁剪 / 自由变换的确认按钮
+      const wire = (id, fn) => {
+        const el = document.getElementById(id);
+        if (el) el.addEventListener('click', fn);
+      };
+      wire('btnCropApply', applyCrop);
+      wire('btnCropCancel', cancelCrop);
+      wire('btnXformCommit', commitXformIfSession);
+      wire('btnXformCancel', cancelXformIfSession);
       stage.addEventListener('pointerdown', onPointerDown);
       stage.addEventListener('pointermove', onPointerMove);
       stage.addEventListener('pointerup', onPointerUp);

@@ -347,6 +347,36 @@
       document.getElementById('btnMask').addEventListener('click', (e) =>
         PL.actions.addMask(e.altKey));
 
+      // 混合模式下拉（PS 面板顶部样式）：选项来自 dialogs.BLEND_OPTIONS
+      const blend = document.getElementById('layerBlend');
+      if (blend && PL.dialogs && PL.dialogs.BLEND_OPTIONS) {
+        PL.dialogs.BLEND_OPTIONS.forEach(([v, t]) => {
+          const op = document.createElement('option');
+          op.value = v;
+          op.textContent = t;
+          blend.appendChild(op);
+        });
+        blend.addEventListener('change', () => {
+          const l = PL.state.stack && PL.state.stack.getById(PL.state.activeId);
+          if (!l) return;
+          l.blendMode = blend.value;
+          PL.history.commit('图层混合模式');
+          PL.refreshAll();
+        });
+      }
+
+      // 锁定透明像素
+      const lock = document.getElementById('btnLockAlpha');
+      if (lock) {
+        lock.addEventListener('click', () => {
+          const l = PL.state.stack && PL.state.stack.getById(PL.state.activeId);
+          if (!l) return;
+          l.lockAlpha = !l.lockAlpha;
+          PL.history.commit(l.lockAlpha ? '锁定透明像素' : '解锁透明像素');
+          PL.refreshAll();
+        });
+      }
+
       // 当前图层：不透明度（input 实时预览，change 入历史）
       const op = document.getElementById('layerOpacity');
       const opVal = document.getElementById('layerOpacityVal');
@@ -368,18 +398,27 @@
     render() {
       const s = PL.state;
       if (!listEl || !s.stack) return;
+      // 保留用户滚动位置：innerHTML 重建会清零 scrollTop，图层多时每次刷新都跳回顶部
+      const keepTop = listEl.scrollTop;
       listEl.innerHTML = '';
       // 顶 → 底 显示
       [...s.stack.layers].reverse().forEach(l => listEl.appendChild(buildRow(l)));
+      listEl.scrollTop = Math.min(keepTop, Math.max(0, listEl.scrollHeight - listEl.clientHeight));
 
       const active = s.stack.getById(s.activeId);
       const op = document.getElementById('layerOpacity');
+      const blend = document.getElementById('layerBlend');
+      const lock = document.getElementById('btnLockAlpha');
       if (active) {
         op.disabled = false;
         op.value = Math.round(active.opacity * 100);
         document.getElementById('layerOpacityVal').textContent = op.value + '%';
+        if (blend) blend.value = active.blendMode;
+        if (lock) lock.classList.toggle('active', !!active.lockAlpha);
       } else {
         op.disabled = true;
+        if (blend) blend.value = 'source-over';
+        if (lock) lock.classList.remove('active');
       }
     },
   };

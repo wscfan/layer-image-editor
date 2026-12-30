@@ -89,6 +89,7 @@
           visible: l.visible,
           opacity: l.opacity,
           blendMode: l.blendMode,
+          lockAlpha: !!l.lockAlpha,
           width: l.width,
           height: l.height,
           pixels: cachedDataURL(l, false),
@@ -131,6 +132,7 @@
       l.visible = m.visible !== false;
       l.opacity = typeof m.opacity === 'number' ? m.opacity : 1;
       l.blendMode = m.blendMode || 'source-over';
+      l.lockAlpha = !!m.lockAlpha;
       l.ctx.drawImage(img, 0, 0);
       if (m.text) {
         l.text = { ...m.text };
@@ -161,6 +163,7 @@
     s.maskEditId = null;
     PL.compositor.resizeCanvas();
     PL.compositor.fit();
+    if (PL.tools && PL.tools.onDocReset) PL.tools.onDocReset(); // 丢弃进行中的变换会话/裁剪框
     if (PL.selection) PL.selection.resetForDocChange(); // 工程文件不含选区，打开后取消
     PL.history.reset('打开工程');
     s.pristine = false; // 打开的工程已「编辑过」，导入图片不再重设画布

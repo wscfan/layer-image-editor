@@ -87,6 +87,7 @@
           visible: l.visible,
           opacity: l.opacity,
           blendMode: l.blendMode,
+          lockAlpha: !!l.lockAlpha,
           width: l.width,
           height: l.height,
           key,                       // 池键：定位该层的像素
@@ -128,6 +129,7 @@
       this.entries.push(snap);
       if (this.entries.length > LIMIT) release(this.entries.shift());
       this.index = this.entries.length - 1;
+      if (PL.historypanel && PL.historypanel.noteNewStep) PL.historypanel.noteNewStep();
       trimPool();   // 像素池超内存上限时逐出最旧条目
       PL.state.pristine = false;
       if (PL.updateHistoryButtons) PL.updateHistoryButtons();
@@ -149,6 +151,7 @@
       });
       this.entries = [snap];
       this.index = 0;
+      if (PL.historypanel && PL.historypanel.noteNewStep) PL.historypanel.noteNewStep();
       // 注意：这里不设置 pristine —— 该标志由调用方（新建文档 / 导入图片）按语义维护，
       // 否则导入完成后会被误置为「未编辑」，导致下次导入整份文档被清空。
       if (PL.updateHistoryButtons) PL.updateHistoryButtons();
@@ -157,14 +160,25 @@
 
     undo() {
       if (!this.canUndo()) return;
+      if (PL.tools && PL.tools.commitXformIfSession) PL.tools.commitXformIfSession(); // 自由变换会话先提交
       this.index--;
       this.restore(this.entries[this.index]);
     },
 
     redo() {
       if (!this.canRedo()) return;
+      if (PL.tools && PL.tools.commitXformIfSession) PL.tools.commitXformIfSession();
       this.index++;
       this.restore(this.entries[this.index]);
+    },
+
+    /** 历史面板跳转到任意步骤（前跳 = 多步重做） */
+    restoreAt(i) {
+      i = Math.max(0, Math.min(this.entries.length - 1, i));
+      if (i === this.index) return;
+      if (PL.tools && PL.tools.commitXformIfSession) PL.tools.commitXformIfSession();
+      this.index = i;
+      this.restore(this.entries[i]);
     },
 
     /** 用快照重建文档 */
@@ -177,6 +191,7 @@
         l.visible = m.visible;
         l.opacity = m.opacity;
         l.blendMode = m.blendMode;
+        l.lockAlpha = !!m.lockAlpha;
         l._pxv = m.pxv;
         const pe = pool.get(m.key);
         if (pe) l.ctx.drawImage(pe.canvas, 0, 0);
