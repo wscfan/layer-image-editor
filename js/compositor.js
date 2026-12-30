@@ -19,11 +19,14 @@
 
   // 蒙版是「不透明灰度画布」（白=显示/黑=隐藏）。合成需要的是 alpha 遮罩：
   // 把灰度搬到 alpha 通道（destination-in 用源 alpha 参与混合）。
-  let maskAlphaCache = { key: null, canvas: null };
+  // 缓存按图层 id 各留一格（LRU）：单格缓存在多个蒙版图层交替渲染时会互相驱逐，
+  // 每帧都重做全画布 getImageData/putImageData 像素转换。
+  const maskAlphaCache = PL.makeIdCache(8);   // id → { mv, canvas }
 
   function maskAlpha(layer) {
-    const key = layer.id + ':' + (layer._maskVersion || 0);
-    if (maskAlphaCache.key === key && maskAlphaCache.canvas) return maskAlphaCache.canvas;
+    const mv = layer._maskVersion || 0;
+    const e = maskAlphaCache.get(layer.id);
+    if (e && e.mv === mv) return e.canvas;
     const c = document.createElement('canvas');
     c.width = layer.width;
     c.height = layer.height;
@@ -37,12 +40,12 @@
       d[i + 3] = g;                          // 灰度 → 可见度
     }
     x.putImageData(img, 0, 0);
-    maskAlphaCache = { key, canvas: c };
+    maskAlphaCache.set(layer.id, { mv, canvas: c });
     return c;
   }
 
-  // 「显示源」链：图层像素 →（曲线）→（蒙版）。结果按 id:pxv:curveV:maskV:enabled 缓存。
-  let dispCache = { key: null, canvas: null };
+  // 「显示源」链：图层像素 →（曲线）→（蒙版）。结果按 id 分格、以 id:pxv:curveV:maskV:enabled 为版本键缓存。
+  const dispCache = PL.makeIdCache(8);        // id → { key, canvas }
 
   function displayCanvas(l) {
     const hasCurve = PL.curves && PL.curves.hasCurves(l);
@@ -50,7 +53,8 @@
     if (!masked) return hasCurve ? PL.curves.previewCanvas(l) : l.canvas;
     const key = [l.id, l._pxv || 0, hasCurve ? l._curveVersion || 0 : '-',
       l._maskVersion || 0, l.maskEnabled !== false ? 1 : 0].join(':');
-    if (dispCache.key === key && dispCache.canvas) return dispCache.canvas;
+    const e = dispCache.get(l.id);
+    if (e && e.key === key) return e.canvas;
     const base = hasCurve ? PL.curves.previewCanvas(l) : l.canvas;
     const c = document.createElement('canvas');
     c.width = l.width;
@@ -59,8 +63,60 @@
     x.drawImage(base, 0, 0);
     x.globalCompositeOperation = 'destination-in';
     x.drawImage(maskAlpha(l), 0, 0);
-    dispCache = { key, canvas: c };
+    dispCache.set(l.id, { key, canvas: c });
     return c;
+  }
+
+  /* ================= 滚轮缩放动画 =================
+     目标值累加 + rAF 指数缓动；任何直接缩放（zoomTo/setZoom/fit）都会停掉动画，
+     避免「动画进行中点了按钮，旧动画又把缩放拽回去」。 */
+  let zoomAnim = 0, zoomTarget = 1, anchorX = 0, anchorY = 0;
+
+  function cancelZoomAnim() {
+    if (zoomAnim) {
+      cancelAnimationFrame(zoomAnim);
+      zoomAnim = 0;
+      zoomTarget = PL.state.zoom;
+    }
+  }
+
+  function zoomToRaw(z1, clientX, clientY) {
+    const d = PL.state.doc;
+    const z0 = PL.state.zoom;
+    z1 = Math.min(8, Math.max(0.05, z1));
+    if (z1 === z0 || !d.width || !d.height) return;
+    const r = els.area.getBoundingClientRect();
+    const pan = PL.state.pan;
+    const areaCx = r.left + r.width / 2;
+    const areaCy = r.top + r.height / 2;
+    const W0 = d.width * z0, H0 = d.height * z0;
+    const W1 = d.width * z1, H1 = d.height * z1;
+    // 旧画布左上角（居中 + pan）
+    const left0 = areaCx + pan.x - W0 / 2;
+    const top0 = areaCy + pan.y - H0 / 2;
+    // 光标相对画布的归一化位置
+    const u = (clientX - left0) / W0;
+    const v = (clientY - top0) / H0;
+    // 缩放后让同一归一化点仍停留在光标下
+    const left1 = clientX - u * W1;
+    const top1 = clientY - v * H1;
+    pan.x = left1 - areaCx + W1 / 2;
+    pan.y = top1 - areaCy + H1 / 2;
+    PL.state.zoom = z1;
+    PL.compositor.applyZoom();
+  }
+
+  function zoomAnimStep() {
+    zoomAnim = 0;
+    const ratio = zoomTarget / PL.state.zoom;
+    if (Math.abs(ratio - 1) < 0.002) {           // 足够接近则收尾
+      zoomToRaw(zoomTarget, anchorX, anchorY);
+      zoomTarget = PL.state.zoom;
+      return;
+    }
+    // 每帧走完剩余差距的 30%，指数逼近，观感更顺滑
+    zoomToRaw(PL.state.zoom * (1 + (ratio - 1) * 0.30), anchorX, anchorY);
+    zoomAnim = requestAnimationFrame(zoomAnimStep);
   }
 
   PL.compositor = {
@@ -71,7 +127,16 @@
       els.stagewrap = document.getElementById('stagewrap');
       els.stageCtx = els.stage.getContext('2d');
       els.overlayCtx = els.overlay.getContext('2d');
+      // 画布区域的布局变化（切工具时选项栏高度变化、窗口缩放、侧栏出现滚动条等）
+      // 都会移动 stage 的屏幕矩形，必须让坐标缓存失效，否则 toDoc 产生几像素的系统偏差。
+      if (typeof ResizeObserver !== 'undefined') {
+        new ResizeObserver(invalidateRect).observe(els.area);
+      }
+      window.addEventListener('resize', invalidateRect);
     },
+
+    /** 强制下次 toDoc 重新读取屏幕矩形（每次指针按下时调用，保证手势起点精确） */
+    invalidateStageRect() { invalidateRect(); },
 
     /** 文档尺寸变化时，重设主画布与覆盖层画布 */
     resizeCanvas() {
@@ -84,11 +149,23 @@
     },
 
     setZoom(z) {
+      cancelZoomAnim();
       PL.state.zoom = Math.min(8, Math.max(0.05, z));
       this.applyZoom();
     },
     zoomIn() { this.setZoom(PL.state.zoom * 1.25); },
     zoomOut() { this.setZoom(PL.state.zoom / 1.25); },
+
+    /** Ctrl/⌘ + 滚轮：目标值累加并启动缓动动画（连续滚动合并为一段动画） */
+    wheelZoom(factor, clientX, clientY) {
+      const d = PL.state.doc;
+      if (!d.width || !d.height) return;
+      anchorX = clientX;
+      anchorY = clientY;
+      if (!zoomAnim) zoomTarget = PL.state.zoom;   // 新一轮动画从当前值起步
+      zoomTarget = Math.min(8, Math.max(0.05, zoomTarget * factor));
+      if (!zoomAnim) zoomAnim = requestAnimationFrame(zoomAnimStep);
+    },
 
     /** 按当前缩放比设置画布 CSS 尺寸（位图尺寸不变） */
     applyZoom() {
@@ -114,34 +191,8 @@
 
     /** 把缩放设为绝对值 z1，并保持屏幕坐标 (clientX, clientY) 下的画面点不动 */
     zoomTo(z1, clientX, clientY) {
-      const d = PL.state.doc;
-      const z0 = PL.state.zoom;
-      z1 = Math.min(8, Math.max(0.05, z1));
-      if (z1 === z0 || !d.width || !d.height) return;
-      const r = els.area.getBoundingClientRect();
-      const pan = PL.state.pan;
-      const areaCx = r.left + r.width / 2;
-      const areaCy = r.top + r.height / 2;
-      const W0 = d.width * z0, H0 = d.height * z0;
-      const W1 = d.width * z1, H1 = d.height * z1;
-      // 旧画布左上角（居中 + pan）
-      const left0 = areaCx + pan.x - W0 / 2;
-      const top0 = areaCy + pan.y - H0 / 2;
-      // 光标相对画布的归一化位置
-      const u = (clientX - left0) / W0;
-      const v = (clientY - top0) / H0;
-      // 缩放后让同一归一化点仍停留在光标下
-      const left1 = clientX - u * W1;
-      const top1 = clientY - v * H1;
-      pan.x = left1 - areaCx + W1 / 2;
-      pan.y = top1 - areaCy + H1 / 2;
-      PL.state.zoom = z1;
-      this.applyZoom();
-    },
-
-    /** 以当前缩放乘以 factor，并以 (clientX, clientY) 为锚点 */
-    zoomAt(factor, clientX, clientY) {
-      this.zoomTo(PL.state.zoom * factor, clientX, clientY);
+      cancelZoomAnim(); // 直接缩放（按钮/适配）时停掉进行中的滚轮动画，避免被旧目标拽回
+      zoomToRaw(z1, clientX, clientY);
     },
 
     /** 适应窗口 */
@@ -178,9 +229,22 @@
         ctx.globalCompositeOperation = l.blendMode;
         // 调整面板的实时预览：只作用于当前图层。
         // ctx.filter 是持久状态，必须逐层显式赋值，否则会「漏」到上方的图层。
-        ctx.filter = (s.previewFilter && l.id === s.previewLayerId) ? s.previewFilter : 'none';
-        // 显示源 = 像素 →（曲线）→（蒙版）
-        ctx.drawImage(displayCanvas(l), 0, 0);
+        if (s.previewFilter && l.id === s.previewLayerId) {
+          ctx.filter = s.previewFilter;
+          // 有选区时预览与烘焙行为一致：只展示选区内的效果
+          if (PL.selection && PL.selection.isActive()) {
+            ctx.save();
+            ctx.clip(PL.selection.outlinePath());
+            ctx.drawImage(displayCanvas(l), 0, 0);
+            ctx.restore();
+          } else {
+            ctx.drawImage(displayCanvas(l), 0, 0);
+          }
+        } else {
+          ctx.filter = 'none';
+          // 显示源 = 像素 →（曲线）→（蒙版）
+          ctx.drawImage(displayCanvas(l), 0, 0);
+        }
       }
       ctx.filter = 'none';
       ctx.globalAlpha = 1;
@@ -189,6 +253,8 @@
 
     clearOverlay() {
       els.overlayCtx.clearRect(0, 0, els.overlay.width, els.overlay.height);
+      // 有选区时补描蚂蚁线：覆盖层每次重绘（笔刷光圈/形状预览/变换框）都保持选区可见
+      if (PL.selection && PL.selection.isActive()) PL.selection.drawAnts(els.overlayCtx);
     },
 
     /** 屏幕事件坐标 → 文档坐标（与缩放无关，按比例换算） */
@@ -203,8 +269,8 @@
       };
     },
 
-    /** 拍平可见图层，用于导出（bgColor 用于 JPG 等不支持透明的格式；scale 为输出缩放） */
-    flatten(mime, quality, bgColor, scale = 1) {
+    /** 拍平可见图层为一张画布（bgColor 用于 JPG 等不支持透明的格式；scale 为输出缩放） */
+    compose(bgColor, scale = 1) {
       const d = PL.state.doc;
       const w = Math.max(1, Math.round(d.width * scale));
       const h = Math.max(1, Math.round(d.height * scale));
@@ -222,7 +288,19 @@
         ctx.globalCompositeOperation = l.blendMode;
         ctx.drawImage(displayCanvas(l), 0, 0, w, h);
       }
-      return c.toDataURL(mime, quality);
+      return c;
+    },
+
+    /** 拍平为 dataURL（大图内存开销高于 flattenBlob，仅在需要同步结果时使用） */
+    flatten(mime, quality, bgColor, scale = 1) {
+      return this.compose(bgColor, scale).toDataURL(mime, quality);
+    },
+
+    /** 拍平为 Blob：编码在后台进行且不生成超长 base64 字符串，大图导出更快更省内存 */
+    flattenBlob(mime, quality, bgColor, scale = 1) {
+      return new Promise((resolve) => {
+        this.compose(bgColor, scale).toBlob(b => resolve(b || null), mime, quality);
+      });
     },
 
     stage() { return els.stage; },

@@ -24,7 +24,9 @@
   let drag = null;      // { layerId, ch, index }
   let hist = null;      // 当前图层直方图
   let visible = false;  // 曲线面板是否可见（不可见时跳过直方图统计）
-  let previewCache = { key: null, canvas: null };
+  // 曲线预览缓存按图层 id 各留一格（LRU）：单格缓存在多个带曲线图层交替合成时
+  // 会互相驱逐，每帧都重做全画布 getImageData + LUT 逐像素替换。
+  const previewCache = PL.makeIdCache(8);   // id → { key, canvas }
 
   /* ==================== 曲线数学 ==================== */
 
@@ -150,7 +152,8 @@
     // 键必须包含像素版本 _pxv：画笔等操作只递增 _pxv，
     // 若键里没有它，带曲线的图层上画画后会命中旧缓存，笔迹被整层旧图覆盖。
     const key = layer.id + ':' + (layer._pxv || 0) + ':' + (layer._curveVersion || 0);
-    if (previewCache.key === key && previewCache.canvas) return previewCache.canvas;
+    const e = previewCache.get(layer.id);
+    if (e && e.key === key) return e.canvas;
     const c = document.createElement('canvas');
     c.width = layer.width;
     c.height = layer.height;
@@ -159,7 +162,7 @@
     const img = c2.getImageData(0, 0, c.width, c.height);
     applyLUTToData(img, getLUTs(layer.curves));
     c2.putImageData(img, 0, 0);
-    previewCache = { key, canvas: c };
+    previewCache.set(layer.id, { key, canvas: c });
     return c;
   }
 
@@ -208,14 +211,12 @@
     const tc = tmp.getContext('2d', { willReadFrequently: true });
     tc.drawImage(layer.canvas, 0, 0, tw, th);
     const d = tc.getImageData(0, 0, tw, th).data;
+    // 通道偏移在循环外选定，避免逐像素分支
+    const off = activeCh === 'r' ? 0 : activeCh === 'g' ? 1 : activeCh === 'b' ? 2 : -1;
     for (let i = 0; i < d.length; i += 4) {
-      let v;
-      switch (activeCh) {
-        case 'r': v = d[i]; break;
-        case 'g': v = d[i + 1]; break;
-        case 'b': v = d[i + 2]; break;
-        default: v = 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
-      }
+      const v = off >= 0
+        ? d[i + off]
+        : 0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2];
       bins[Math.max(0, Math.min(255, Math.round(v)))]++;
     }
     let max = 1;
@@ -433,9 +434,16 @@
     if (!layer || !hasCurves(layer)) return;
     PL.bakeIfText(layer); // 曲线直接改像素，文字图层需固化
     const luts = getLUTs(layer.curves);
-    const img = layer.ctx.getImageData(0, 0, layer.width, layer.height);
+    // 先产出整层结果，再按选区写回（无选区 = 整层替换）
+    const tmp = document.createElement('canvas');
+    tmp.width = layer.width;
+    tmp.height = layer.height;
+    const tc = tmp.getContext('2d');
+    tc.drawImage(layer.canvas, 0, 0);
+    const img = tc.getImageData(0, 0, tmp.width, tmp.height);
     applyLUTToData(img, luts);
-    layer.ctx.putImageData(img, 0, 0);
+    tc.putImageData(img, 0, 0);
+    PL.filters.bakeResult(layer, tmp);
     layer.markDirty();
     layer.curves = null;
     bumpVersion(layer);

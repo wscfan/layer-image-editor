@@ -50,6 +50,7 @@
         input.type = 'color';
         input.id = f.id;
         input.value = f.value || '#000000';
+        if (f.disabled) input.disabled = true;
         const txt = el('span', 'val', (f.value || '').toUpperCase());
         input.addEventListener('input', () => { txt.textContent = input.value.toUpperCase(); });
         field.append(input, txt);
@@ -61,6 +62,7 @@
         input.id = f.id;
         input.min = f.min; input.max = f.max; input.step = f.step || 1;
         input.value = f.value;
+        if (f.disabled) input.disabled = true;
         const val = el('span', 'val', fmtRange(f));
         input.addEventListener('input', () => { val.textContent = fmtRange(f, input.value); });
         field.append(input, val);
@@ -69,6 +71,7 @@
       case 'select': {
         const sel = el('select');
         sel.id = f.id;
+        if (f.disabled) sel.disabled = true;
         (f.options || []).forEach(([v, t]) => {
           const op = el('option', null, t);
           op.value = v;
@@ -83,6 +86,7 @@
         box.type = 'checkbox';
         box.id = f.id;
         box.checked = !!f.value;
+        if (f.disabled) box.disabled = true;
         field.append(box, el('span', 'check-text', f.text || ''));
         break;
       }
@@ -94,6 +98,7 @@
         if (f.min != null) input.min = f.min;
         if (f.max != null) input.max = f.max;
         if (f.step != null) input.step = f.step;
+        if (f.disabled) input.disabled = true;
         field.appendChild(input);
       }
     }

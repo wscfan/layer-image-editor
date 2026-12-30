@@ -57,10 +57,10 @@
 
   /** 超出内存上限时逐出最旧的历史条目，直到池内存回落 */
   function trimPool() {
-    while (poolBytes > MAX_POOL_BYTES) {
-      const oldest = PL.history.entries.shift();
-      if (!oldest) { pool.clear(); poolBytes = 0; break; }
-      release(oldest);
+    // 至少保留 1 条（当前状态）：单条快照就超限的超大文档接受超出，
+    // 否则会把唯一历史逐出，undo/redo 同时失效。
+    while (poolBytes > MAX_POOL_BYTES && PL.history.entries.length > 1) {
+      release(PL.history.entries.shift());
       PL.history.index = Math.max(0, PL.history.index - 1);
     }
   }

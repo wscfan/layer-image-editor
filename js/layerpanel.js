@@ -10,13 +10,50 @@
   let listEl;
   let ctxMenu = null;
 
+  /* 缩略图缓存（id@pxv / id@maskV 一份小画布）：面板每次刷新都会重建行 DOM，
+     若不缓存，重命名/排序/撤销属性这类与像素无关的操作也要把每层大画布重新缩放绘制一遍。 */
+  const thumbCache = new Map();   // layerId → { pxv, canvas }
+  const maskThumbCache = new Map(); // layerId → { mv, canvas }
+
+  function cachedThumb(layer) {
+    const pxv = layer._pxv || 0;
+    let e = thumbCache.get(layer.id);
+    if (!e || e.pxv !== pxv) {
+      const c = document.createElement('canvas');
+      c.width = 96;
+      c.height = 72;
+      const s = Math.min(c.width / layer.width, c.height / layer.height);
+      const w = layer.width * s, h = layer.height * s;
+      c.getContext('2d').drawImage(layer.canvas, (c.width - w) / 2, (c.height - h) / 2, w, h);
+      if (thumbCache.size > 64) thumbCache.clear();
+      thumbCache.set(layer.id, { pxv, canvas: c });
+      e = thumbCache.get(layer.id);
+    }
+    return e.canvas;
+  }
+
+  function cachedMaskThumb(layer) {
+    const mv = layer._maskVersion || 0;
+    let e = maskThumbCache.get(layer.id);
+    if (!e || e.mv !== mv) {
+      const c = document.createElement('canvas');
+      c.width = 64;
+      c.height = 64;
+      const s = Math.min(c.width / layer.width, c.height / layer.height);
+      const w = layer.width * s, h = layer.height * s;
+      c.getContext('2d').drawImage(layer.mask, (c.width - w) / 2, (c.height - h) / 2, w, h);
+      if (maskThumbCache.size > 64) maskThumbCache.clear();
+      maskThumbCache.set(layer.id, { mv, canvas: c });
+      e = maskThumbCache.get(layer.id);
+    }
+    return e.canvas;
+  }
+
   function drawThumb(thumb, layer) {
     const c = thumb.getContext('2d');
     c.fillStyle = '#191a1e';
     c.fillRect(0, 0, thumb.width, thumb.height);
-    const s = Math.min(thumb.width / layer.width, thumb.height / layer.height);
-    const w = layer.width * s, h = layer.height * s;
-    c.drawImage(layer.canvas, (thumb.width - w) / 2, (thumb.height - h) / 2, w, h);
+    c.drawImage(cachedThumb(layer), 0, 0);
   }
 
   /** 蒙版缩略图：黑白显示；停用时叠红叉 */
@@ -24,9 +61,7 @@
     const c = thumb.getContext('2d');
     c.fillStyle = '#191a1e';
     c.fillRect(0, 0, thumb.width, thumb.height);
-    const s = Math.min(thumb.width / layer.width, thumb.height / layer.height);
-    const w = layer.width * s, h = layer.height * s;
-    c.drawImage(layer.mask, (thumb.width - w) / 2, (thumb.height - h) / 2, w, h);
+    c.drawImage(cachedMaskThumb(layer), 0, 0);
     if (layer.maskEnabled === false) {
       c.strokeStyle = '#ff5252';
       c.lineWidth = 5;

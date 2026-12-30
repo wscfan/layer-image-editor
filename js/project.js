@@ -51,6 +51,29 @@
 
   /* ================= 序列化 / 反序列化 ================= */
 
+  /* PNG dataURL 缓存（key = 图层id@像素版本[@m蒙版版本]）：
+     toDataURL 是序列化中最贵的操作。自动草稿在每次历史提交后 3 秒触发一次，
+     未改动的图层若每次都重新编码整幅 PNG，多图层文档上开销巨大；
+     像素版本未变则直接复用上次的编码结果。 */
+  const dataUrlCache = new Map();
+  let dataUrlCacheBytes = 0;
+
+  function cachedDataURL(l, isMask) {
+    const key = l.id + '@' + (l._pxv || 0) + (isMask ? '@m' + (l._maskVersion || 0) : '');
+    let url = dataUrlCache.get(key);
+    if (!url) {
+      url = (isMask ? l.mask : l.canvas).toDataURL('image/png');
+      dataUrlCache.set(key, url);
+      dataUrlCacheBytes += url.length;
+      if (dataUrlCacheBytes > 64 * 1024 * 1024) { // 上限 64MB，超出整体清空（简单可靠）
+        dataUrlCache.clear();
+        dataUrlCacheBytes = 0;
+        dataUrlCache.set(key, url);
+      }
+    }
+    return url;
+  }
+
   function serialize() {
     const s = PL.state;
     return {
@@ -68,14 +91,14 @@
           blendMode: l.blendMode,
           width: l.width,
           height: l.height,
-          pixels: l.canvas.toDataURL('image/png'),
+          pixels: cachedDataURL(l, false),
           text: l.text ? { ...l.text } : null,
           curves: l.curves ? JSON.parse(JSON.stringify(l.curves)) : null,
           mask: null,
         };
         if (l.mask) {
           m.mask = {
-            pixels: l.mask.toDataURL('image/png'),
+            pixels: cachedDataURL(l, true),
             enabled: l.maskEnabled !== false,
           };
         }
@@ -138,6 +161,7 @@
     s.maskEditId = null;
     PL.compositor.resizeCanvas();
     PL.compositor.fit();
+    if (PL.selection) PL.selection.resetForDocChange(); // 工程文件不含选区，打开后取消
     PL.history.reset('打开工程');
     s.pristine = false; // 打开的工程已「编辑过」，导入图片不再重设画布
     PL.refreshAll();

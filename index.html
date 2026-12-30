@@ -22,7 +22,7 @@
     <button id="btnRedo" title="重做 (Ctrl+Shift+Z)">↪ 重做</button>
   </div>
   <div class="group">
-    <button id="btnExportPng" class="primary" title="导出图片 (Ctrl+S 快速导出 PNG)">导出 PNG</button>
+    <button id="btnExportPng" class="primary" title="导出图片（PNG/JPG/WebP，可设质量与缩放）">导出 PNG</button>
     <button id="btnExportJpg" title="导出 JPG">导出 JPG</button>
   </div>
 </header>
@@ -67,11 +67,22 @@
     <input type="number" id="fontSize" min="8" max="400" value="48" class="num">
   </div>
   <div class="opt tip" data-show="text"><span>点击画布直接输入文字；点击已有文字可重新编辑（Esc 取消 · Ctrl+Enter 完成）</span></div>
-  <div class="opt mask-notice hidden" id="maskNotice"><span>◧ 正在编辑蒙版（白=显示 · 黑=隐藏）— 点图层缩略图或按 \\ 返回图层</span></div>
+  <div class="opt mask-notice hidden" id="maskNotice"><span>◧ 正在编辑蒙版（白=显示 · 黑=隐藏）— 点图层缩略图或按 \ 返回图层</span></div>
   <div class="opt opt-end">
     <button type="button" class="mini" id="btnToolSettings" title="打开工具设置（完整参数）">⚙ 工具设置</button>
   </div>
   <div class="opt tip" data-show="move"><span>拖动可移动当前图层内容（超出画布的部分会被裁剪）</span></div>
+  <div class="opt" data-show="marquee">
+    <label for="selShape">形状</label>
+    <select id="selShape">
+      <option value="rect" selected>矩形</option>
+      <option value="ellipse">椭圆</option>
+    </select>
+    <button type="button" class="mini" id="btnSelAll" title="全选 (Ctrl+A)">全选</button>
+    <button type="button" class="mini" id="btnSelInvert" title="反选 (Ctrl+Shift+I)">反选</button>
+    <button type="button" class="mini" id="btnSelNone" title="取消选择 (Esc)">取消</button>
+  </div>
+  <div class="opt tip" data-show="marquee"><span>拖拽创建选区 · Shift+拖拽=加选 · Alt+拖拽=减选 · 拖入选区内部=移动选区 · 画笔/填充/形状/滤镜只作用于选区内</span></div>
   <div class="opt" data-show="scale">
     <label>内容</label>
     <span class="val" id="xformSize">—</span>
@@ -97,6 +108,7 @@
     <button type="button" class="tool" data-tool="move"    title="移动图层 (M)">✥</button>
     <button type="button" class="tool" data-tool="scale"   title="缩放/变换 (S)：拖角等比缩放，Shift 自由拉伸，拖内容中间移动">⤢</button>
     <button type="button" class="tool" data-tool="picker"  title="吸管 (I)，点击取色">💧</button>
+    <button type="button" class="tool" data-tool="marquee" title="选区 (U)：拖拽框选，Shift+拖拽=加选，Alt+拖拽=减选，拖入选区内部=移动选区，Esc 取消">⬚</button>
     <button type="button" class="tool" data-tool="pan"     title="抓手/平移画布 (H)，拖动画布">✋</button>
   </nav>
 
@@ -208,7 +220,7 @@
   <span id="docInfo">—</span>
   <span id="posInfo" class="val"></span>
   <span class="spacer"></span>
-  <span class="hint">B 画笔 · E 橡皮 · G 填充 · T 文字 · S 缩放 · M 移动 · I 吸管 · Ctrl+Z 撤销 · Ctrl+S 保存工程 · 方向键微调 · Ctrl+滚轮 缩放</span>
+  <span class="hint">B 画笔 · E 橡皮 · G 填充 · T 文字 · S 缩放 · M 移动 · U 选区 · I 吸管 · H/空格拖动 平移 · Ctrl+Z 撤销 · Ctrl+S 保存工程 · 方向键微调 · Ctrl+滚轮 缩放</span>
 </footer>
 
 <!-- 隐藏的文件选择框 -->
@@ -216,6 +228,7 @@
 
 <script src="js/layer.js"></script>
 <script src="js/history.js"></script>
+<script src="js/selection.js"></script>
 <script src="js/filters.js"></script>
 <script src="js/curves.js"></script>
 <script src="js/modal.js"></script>

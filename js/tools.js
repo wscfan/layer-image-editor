@@ -13,12 +13,28 @@
     drawing: false,
     stroke: null,  // 画笔 / 橡皮
     shape: null,   // 矩形 / 椭圆
+    marquee: null, // 选区拖拽（矩形 / 椭圆框选）
+    selMove: null, // 选区平移拖拽
     moveOp: null,  // 移动图层
     xform: null,   // 缩放 / 变换
     pan: null,     // 画布平移（抓手工具）
   };
 
   const STAMP_SPACING_RATIO = 0.12;  // 印章间距 = 笔刷直径 × 该比例
+
+  let lastPos = null; // 最近指针位置（文档坐标），供覆盖层重绘（蚂蚁线 tick）使用
+
+  /* 笔迹按选区裁剪用的离屏缓冲（复用，随文档尺寸重建） */
+  let selBuf = null;
+  function strokeSelBuf(w, h) {
+    if (!selBuf || selBuf.canvas.width !== w || selBuf.canvas.height !== h) {
+      const c = document.createElement('canvas');
+      c.width = w;
+      c.height = h;
+      selBuf = { canvas: c, ctx: c.getContext('2d') };
+    }
+    return selBuf;
+  }
 
   /* ================= 小工具函数 ================= */
 
@@ -187,7 +203,21 @@
     c.globalAlpha = T.stroke.opacity;
     // 蒙版目标永远 source-over（橡皮在蒙版上画黑）；图层目标橡皮才用 destination-out
     c.globalCompositeOperation = (erase && !isMask) ? 'destination-out' : 'source-over';
-    c.drawImage(buf, 0, 0);
+    if (PL.selection && PL.selection.isActive()) {
+      // 有选区：笔迹先按选区裁剪再合成，选区外的既有像素不受影响
+      const sb = strokeSelBuf(layer.width, layer.height);
+      sb.ctx.save();
+      sb.ctx.globalAlpha = 1;
+      sb.ctx.globalCompositeOperation = 'source-over';
+      sb.ctx.clearRect(0, 0, layer.width, layer.height);
+      sb.ctx.drawImage(buf, 0, 0);
+      sb.ctx.globalCompositeOperation = 'destination-in';
+      sb.ctx.drawImage(PL.selection.canvas(), 0, 0);
+      sb.ctx.restore();
+      c.drawImage(sb.canvas, 0, 0);
+    } else {
+      c.drawImage(buf, 0, 0);
+    }
     c.restore();
     if (isMask) layer.markMaskDirty();
     else layer.markDirty();
@@ -269,7 +299,8 @@
     const o = PL.state.toolOptions;
     const z = PL.state.zoom;
     ctx.save();
-    // 1) 实际效果：与 commitShape 完全一致的填充/描边
+    // 1) 实际效果：与 commitShape 完全一致的填充/描边（有选区时只显示选区内部分）
+    const hasSel = PL.selection && PL.selection.isActive();
     ctx.globalAlpha = o.opacity;
     ctx.fillStyle = o.color;
     ctx.strokeStyle = o.color;
@@ -277,7 +308,17 @@
     ctx.beginPath();
     if (PL.state.tool === 'rect') ctx.rect(r.x, r.y, r.w, r.h);
     else ctx.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
-    if (o.shapeMode === 'stroke') ctx.stroke();
+    if (hasSel) {
+      ctx.save();
+      ctx.clip(PL.selection.outlinePath());
+      if (o.shapeMode === 'stroke') ctx.stroke();
+      else ctx.fill();
+      ctx.restore();
+      // 恢复当前路径（save/restore 不含路径，无需重建）
+      ctx.beginPath();
+      if (PL.state.tool === 'rect') ctx.rect(r.x, r.y, r.w, r.h);
+      else ctx.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
+    } else if (o.shapeMode === 'stroke') ctx.stroke();
     else ctx.fill();
     // 2) 虚线边界（复用同一路径），便于观察位置与大小
     ctx.globalAlpha = 1;
@@ -296,6 +337,63 @@
     ctx.restore();
   }
 
+  /* ================= 选区（矩形 / 椭圆框选） ================= */
+
+  /** 框选预览：选区外压暗 + 虚线边界（蚂蚁线由 clearOverlay 统一重绘） */
+  function drawMarqueePreview() {
+    const ctx = PL.compositor.overlayCtx();
+    PL.compositor.clearOverlay();
+    const m = T.marquee;
+    const r = shapeRect(m.start, m.cur, m.mode === 'replace' && m.shift);
+    if (r.w < 0.5 && r.h < 0.5) return;
+    const z = PL.state.zoom;
+    const d = PL.state.doc;
+    ctx.save();
+    // 选区外压暗
+    ctx.fillStyle = 'rgba(0,0,0,.35)';
+    ctx.fillRect(0, 0, d.width, d.height);
+    ctx.globalCompositeOperation = 'destination-out';
+    ctx.beginPath();
+    if (m.ellipse) ctx.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
+    else ctx.rect(r.x, r.y, r.w, r.h);
+    ctx.fill();
+    // 虚线边界
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = Math.max(1, 1.2 / z);
+    ctx.setLineDash([4 / z, 4 / z]);
+    ctx.beginPath();
+    if (m.ellipse) ctx.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
+    else ctx.rect(r.x, r.y, r.w, r.h);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  /** 覆盖层整体重绘：按当前状态恢复画笔光圈 / 形状预览 / 变换框（蚂蚁线由 clearOverlay 补描） */
+  function redrawOverlay() {
+    PL.compositor.clearOverlay();
+    if (PL.state.spacePan || T.pan) return;
+    if (T.stroke) { if (lastPos) drawBrushCursor(lastPos); return; }
+    if (T.shape) { drawShapePreview(); return; }
+    if (T.marquee) { drawMarqueePreview(); return; }
+    if (T.selMove) return; // 蚂蚁线带平移偏移，clearOverlay 已画
+    if (T.xform) { drawXformUI(refreshBBox()); return; }
+    if (PL.state.tool === 'brush' || PL.state.tool === 'eraser') {
+      if (lastPos && !PL.state.spacePan) drawBrushCursor(lastPos);
+    } else if (PL.state.tool === 'scale') {
+      drawXformUI(refreshBBox());
+    }
+  }
+
+  /** Esc 取消选区时调用：终止进行中的框选 / 选区平移拖拽 */
+  function cancelMarqueeDrag() {
+    if (!T.marquee && !T.selMove) return;
+    T.marquee = null;
+    T.selMove = null;
+    T.drawing = false;
+    PL.compositor.clearOverlay();
+  }
+
   function commitShape() {
     const layer = T.shape.layer;
     const r = shapeRect(T.shape.start, T.shape.cur, T.shape.shift);
@@ -309,17 +407,42 @@
     const o = PL.state.toolOptions;
     const color = tgt.isMask ? grayHex(o.color) : o.color;
     const c = tgt.ctx;
-    c.save();
-    c.globalAlpha = o.opacity;
-    c.fillStyle = color;
-    c.strokeStyle = color;
-    c.lineWidth = o.strokeWidth;
-    c.beginPath();
-    if (PL.state.tool === 'rect') c.rect(r.x, r.y, r.w, r.h);
-    else c.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
-    if (o.shapeMode === 'stroke') c.stroke();
-    else c.fill();
-    c.restore();
+    const drawShape = (ctx) => {
+      ctx.beginPath();
+      if (PL.state.tool === 'rect') ctx.rect(r.x, r.y, r.w, r.h);
+      else ctx.ellipse(r.x + r.w / 2, r.y + r.h / 2, r.w / 2, r.h / 2, 0, 0, Math.PI * 2);
+      if (o.shapeMode === 'stroke') ctx.stroke();
+      else ctx.fill();
+    };
+    const hasSel = PL.selection && PL.selection.isActive();
+    if (hasSel) {
+      // 有选区：形状画进临时画布，按选区裁剪后合成（不影响选区外像素）
+      const tmp = document.createElement('canvas');
+      tmp.width = layer.width;
+      tmp.height = layer.height;
+      const tc = tmp.getContext('2d');
+      tc.globalAlpha = o.opacity;
+      tc.fillStyle = color;
+      tc.strokeStyle = color;
+      tc.lineWidth = o.strokeWidth;
+      drawShape(tc);
+      tc.globalAlpha = 1;
+      tc.globalCompositeOperation = 'destination-in';
+      tc.drawImage(PL.selection.canvas(), 0, 0);
+      c.save();
+      c.globalAlpha = 1;
+      c.globalCompositeOperation = 'source-over';
+      c.drawImage(tmp, 0, 0);
+      c.restore();
+    } else {
+      c.save();
+      c.globalAlpha = o.opacity;
+      c.fillStyle = color;
+      c.strokeStyle = color;
+      c.lineWidth = o.strokeWidth;
+      drawShape(c);
+      c.restore();
+    }
     if (tgt.isMask) layer.markMaskDirty();
     else layer.markDirty();
     PL.history.commit('绘制形状' + (tgt.isMask ? '（蒙版）' : ''));
@@ -466,8 +589,8 @@
   /**
    * @returns {boolean} 是否实际修改了像素（未修改则不入撤销历史）
    */
-  /** 泛洪填充（可直接作用于任意 ctx，供图层与蒙版共用） */
-  function floodFillOn(ctx, w, h, p, colorHex, tol) {
+  /** 泛洪填充（可直接作用于任意 ctx，供图层与蒙版共用；selBits 限制只在选区内扩散） */
+  function floodFillOn(ctx, w, h, p, colorHex, tol, selBits) {
     const sx = Math.floor(p.x), sy = Math.floor(p.y);
     if (sx < 0 || sy < 0 || sx >= w || sy >= h) return false;
     const [fr, fg, fb] = hexToRgb(colorHex);
@@ -478,9 +601,11 @@
     if (tr === fr && tg === fg && tb === fb && ta === 255) return false;
     const visited = new Uint8Array(w * h);
     const stack = [sy * w + sx];
+    const allowed = (pi) => !selBits || selBits[pi] === 1;
+    if (!allowed(sy * w + sx)) return false; // 种子点不在选区内
     while (stack.length) {
       const pi = stack.pop();
-      if (visited[pi]) continue;
+      if (visited[pi] || !allowed(pi)) continue;
       const i = pi * 4;
       if (Math.abs(d[i] - tr) > tol || Math.abs(d[i + 1] - tg) > tol ||
           Math.abs(d[i + 2] - tb) > tol || Math.abs(d[i + 3] - ta) > tol) continue;
@@ -501,7 +626,8 @@
     const tgt = paintTarget(layer);
     if (!tgt.isMask) PL.bakeIfText(layer);
     const color = tgt.isMask ? grayHex(o.color) : o.color;
-    if (!floodFillOn(tgt.ctx, layer.width, layer.height, p, color, o.tolerance)) return false;
+    const selBits = (PL.selection && PL.selection.isActive()) ? PL.selection.bits() : null;
+    if (!floodFillOn(tgt.ctx, layer.width, layer.height, p, color, o.tolerance, selBits)) return false;
     if (tgt.isMask) layer.markMaskDirty();
     else layer.markDirty();
     return true;
@@ -703,6 +829,8 @@
   function onPointerDown(e) {
     if (e.button !== 0) return;
     e.preventDefault();
+    // 手势起点强制重读屏幕矩形：布局可能在悬停期间变化（ResizeObserver 只覆盖部分场景）
+    PL.compositor.invalidateStageRect();
     const s = PL.state;
     const p = PL.compositor.toDoc(e);
     const tool = s.tool;
@@ -716,6 +844,30 @@
     }
 
     if (tool === 'picker') { pickColor(p); return; }
+
+    if (tool === 'marquee') {
+      const add = e.shiftKey, sub = e.altKey;
+      const sb = PL.selection.isActive() ? PL.selection.bounds() : null;
+      if (!add && !sub && sb &&
+          p.x >= sb.x && p.x <= sb.x + sb.w && p.y >= sb.y && p.y <= sb.y + sb.h) {
+        // 点在选区内部：拖动 = 平移选区
+        T.selMove = { base: PL.selection.clone(), start: p, dx: 0, dy: 0 };
+        T.drawing = true;
+        PL.selection.setAntsOffset(0, 0);
+        e.target.setPointerCapture(e.pointerId);
+        return;
+      }
+      T.marquee = {
+        start: p, cur: p,
+        mode: add ? 'add' : sub ? 'subtract' : 'replace',
+        ellipse: PL.selection.shapeKind === 'ellipse',
+        shift: e.shiftKey,
+      };
+      T.drawing = true;
+      e.target.setPointerCapture(e.pointerId);
+      drawMarqueePreview();
+      return;
+    }
 
     if (tool === 'fill') {
       const layer = activeLayerForPainting();
@@ -790,6 +942,7 @@
 
   function onPointerMove(e) {
     const p = PL.compositor.toDoc(e);
+    lastPos = p;
     if (PL.updatePos) PL.updatePos(p);
     const s = PL.state;
 
@@ -812,12 +965,27 @@
         if (h) stage.style.cursor = resizeCursors[h];
         else stage.style.cursor = box && p.x >= box.x && p.x <= box.x + box.w &&
           p.y >= box.y && p.y <= box.y + box.h ? 'move' : 'default';
+      } else if (s.tool === 'marquee') {
+        // 悬停：选区内部显示移动光标
+        const sb = PL.selection.isActive() ? PL.selection.bounds() : null;
+        PL.compositor.stage().style.cursor =
+          sb && p.x >= sb.x && p.x <= sb.x + sb.w && p.y >= sb.y && p.y <= sb.y + sb.h
+            ? 'move' : 'crosshair';
       }
       return;
     }
     if (T.stroke) {
       moveStroke(p);
       drawBrushCursor(p);
+    } else if (T.marquee) {
+      T.marquee.cur = p;
+      T.marquee.shift = e.shiftKey;
+      drawMarqueePreview();
+    } else if (T.selMove) {
+      T.selMove.dx = Math.round(p.x - T.selMove.start.x);
+      T.selMove.dy = Math.round(p.y - T.selMove.start.y);
+      PL.selection.setAntsOffset(T.selMove.dx, T.selMove.dy);
+      PL.compositor.clearOverlay(); // 蚂蚁线跟随平移
     } else if (T.shape) {
       T.shape.cur = p;
       T.shape.shift = e.shiftKey;
@@ -884,6 +1052,20 @@
     }
     if (T.stroke) {
       endStroke();
+    } else if (T.marquee) {
+      const m = T.marquee;
+      T.marquee = null;
+      T.drawing = false;
+      PL.compositor.clearOverlay();
+      const r = shapeRect(m.start, m.cur, m.mode === 'replace' && m.shift);
+      if (r.w >= 1 && r.h >= 1) {
+        PL.selection.setFromShape(r.x, r.y, r.w, r.h, m.ellipse, m.mode);
+      }
+    } else if (T.selMove) {
+      const { base, dx, dy } = T.selMove;
+      T.selMove = null;
+      T.drawing = false;
+      PL.selection.endTranslate(base, dx, dy);
     } else if (T.shape) {
       commitShape();
     } else if (T.xform) {
@@ -919,8 +1101,17 @@
   PL.tools = {
     get drawing() { return T.drawing; },
 
+    /** 是否正在框选 / 平移选区（Esc 中断选区拖拽时使用） */
+    get marqueeDragging() { return !!(T.marquee || T.selMove); },
+
     /** 供工程文件加载时重建文字命中框 */
     measureTextBox,
+
+    /** 覆盖层整体重绘（蚂蚁线动画 tick 调用） */
+    redrawOverlay,
+
+    /** Esc 取消选区时终止进行中的框选 / 选区平移拖拽 */
+    cancelMarqueeDrag,
 
     /** 切换到某工具时由 main.setTool 调用 */
     activate(tool) {
@@ -991,6 +1182,10 @@
         l.text = { ...tb, fontSize: Math.max(1, tb.fontSize * f),
           x: d.width / 2 + (tb.x - cx) * f, y: d.height / 2 + (tb.y - cy) * f };
         renderTextLayer(l);
+        // 蒙版与文字做同一变换（缩放并移向画布中心），否则文字移动后蒙版会错位
+        if (l.mask) {
+          applyMaskTransform(l, l.cloneMask(), f, f, cx, cy, d.width / 2 - cx, d.height / 2 - cy);
+        }
       } else {
         PL.bakeIfText(l);
         applyScaleAbout(l, l.clonePixels(), f, f, cx, cy, d.width / 2 - cx, d.height / 2 - cy,

@@ -238,6 +238,7 @@
     S.pristine = true;   // 新建文档属于「未编辑」状态：首张导入的图片可自适应画布尺寸
     PL.compositor.resizeCanvas();
     PL.compositor.fit();
+    if (PL.selection) PL.selection.resetForDocChange(); // 文档已换，选区失效
     PL.history.reset(label || '新建文档');
     PL.adjust.reset(false);
     PL.refreshAll();
@@ -288,6 +289,7 @@
     S.activeId = kept ? kept.id : (stack.top ? stack.top.id : null);
     PL.compositor.resizeCanvas();
     PL.compositor.fit();
+    if (PL.selection) PL.selection.resetForDocChange(); // 画布尺寸已变，选区失效
     PL.history.commit('调整文档尺寸');
     PL.refreshAll();
   }
@@ -349,14 +351,6 @@
     PL.refreshAll();
   }
 
-  function exportImage(mime, ext, bgColor, quality) {
-    const url = PL.compositor.flatten(mime, quality, bgColor);
-    const a = document.createElement('a');
-    const ts = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
-    a.href = url;
-    a.download = `layerpaint-${ts}.${ext}`;
-    a.click();
-  }
   /* ================= 工具切换 ================= */
 
   function setTool(tool) {
@@ -438,6 +432,17 @@
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
 
+      // Esc：取消选区；框选 / 选区平移拖拽进行中也可随时中断
+      if (e.key === 'Escape' && (!PL.tools.drawing || PL.tools.marqueeDragging)) {
+        if (PL.selection.isActive()) PL.selection.deselect(); // 内部会终止选区拖拽
+        else PL.tools.cancelMarqueeDrag();
+        return;
+      }
+
+      // 手势（笔画/变换/框选）进行中屏蔽其余全部快捷键：
+      // 撤销/复制会重建图层数据，破坏进行中的操作（工具状态持有旧图层引用）
+      if (PL.tools.drawing) return;
+
       if (mod && k === 'z') {
         e.preventDefault();
         e.shiftKey ? PL.history.redo() : PL.history.undo();
@@ -446,9 +451,9 @@
       if (mod && k === 'y') { e.preventDefault(); PL.history.redo(); return; }
       if (mod && k === 's') { e.preventDefault(); PL.project.saveFile(); return; }
       if (mod && k === 'd') { e.preventDefault(); PL.actions.duplicateLayer(); return; }
+      if (mod && k === 'a') { e.preventDefault(); PL.selection.selectAll(); return; }
+      if (mod && e.shiftKey && k === 'i') { e.preventDefault(); PL.selection.invert(); return; }
       if (mod) return;
-
-      if (PL.tools.drawing) return;
 
       // 方向键微调当前图层（Shift = 10px；连续按键防抖合并为一次历史）
       const NUDGE = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
@@ -462,6 +467,7 @@
       const map = {
         b: 'brush', e: 'eraser', m: 'move', g: 'fill',
         r: 'rect', o: 'ellipse', t: 'text', i: 'picker', s: 'scale', h: 'pan',
+        u: 'marquee',
       };
       if (map[k]) { setTool(map[k]); return; }
 
@@ -493,6 +499,15 @@
           l.maskCtx.fillRect(0, 0, l.width, l.height);
           l.markMaskDirty();
           PL.history.commit('清空蒙版');
+        } else if (PL.selection.isActive()) {
+          // 有选区：只清除选区内的内容
+          PL.bakeIfText(l);
+          l.ctx.save();
+          l.ctx.globalCompositeOperation = 'destination-out';
+          l.ctx.drawImage(PL.selection.canvas(), 0, 0);
+          l.ctx.restore();
+          l.markDirty();
+          PL.history.commit('清除选区内容');
         } else {
           PL.bakeIfText(l); // 清空像素后文字数据与像素不再对应，需固化
           l.ctx.clearRect(0, 0, l.width, l.height);
@@ -628,31 +643,15 @@
     document.getElementById('zoomOut').addEventListener('click', () => PL.compositor.zoomOut());
     document.getElementById('zoomFit').addEventListener('click', () => PL.compositor.fit());
     document.getElementById('zoom100').addEventListener('click', () => PL.compositor.setZoom(1));
-    // 滚轮缩放：仅 Ctrl/⌘ + 滚轮触发；目标值累加 + rAF 指数缓动，缩放更慢更丝滑
+    // 滚轮缩放：仅 Ctrl/⌘ + 滚轮触发；目标值累加 + rAF 指数缓动在 compositor 内部完成
+    //（直接缩放会自动停掉进行中的动画，避免旧动画把缩放拽回去）
     const area = PL.compositor.area();
-    let targetZoom = 0, anchorX = 0, anchorY = 0, zoomRaf = 0;
-    const easeZoom = () => {
-      zoomRaf = 0;
-      const ratio = targetZoom / PL.state.zoom;
-      if (Math.abs(ratio - 1) < 0.002) {           // 足够接近则收尾
-        PL.compositor.zoomTo(targetZoom, anchorX, anchorY);
-        targetZoom = PL.state.zoom;
-        return;
-      }
-      // 每帧走完剩余差距的 30%，指数逼近，观感更顺滑
-      PL.compositor.zoomTo(PL.state.zoom * (1 + (ratio - 1) * 0.30), anchorX, anchorY);
-      zoomRaf = requestAnimationFrame(easeZoom);
-    };
     area.addEventListener('wheel', (e) => {
       if (!e.ctrlKey && !e.metaKey) return;         // 直接滚轮不缩放，仅 Ctrl/⌘ + 滚轮
       e.preventDefault();
       const delta = e.deltaMode === 1 ? e.deltaY * 16 : e.deltaY; // 行→像素
-      anchorX = e.clientX; anchorY = e.clientY;
-      if (!zoomRaf) targetZoom = PL.state.zoom;     // 新一轮动画从当前值起步
-      // 每事件按滚动量连续缩放，系数远小于原来的固定 1.1，滚得慢一点
-      const f = Math.exp(-delta * 0.0008);
-      targetZoom = Math.min(8, Math.max(0.05, targetZoom * f));
-      if (!zoomRaf) zoomRaf = requestAnimationFrame(easeZoom);
+      // 每事件按滚动量连续缩放，系数小于固定步进，滚得慢一点更丝滑
+      PL.compositor.wheelZoom(Math.exp(-delta * 0.0008), e.clientX, e.clientY);
     }, { passive: false });
   }
 
@@ -677,6 +676,7 @@
     PL.layerpanel.init();
     PL.adjust.init();
     PL.curves.init();
+    PL.selection.init();
     PL.dialogs.init();
 
     initTopbar();

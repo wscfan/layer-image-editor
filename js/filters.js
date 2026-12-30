@@ -3,11 +3,48 @@
  *
  * 大部分效果基于 Canvas 2D 的 ctx.filter（CSS filter 语法）；
  * 锐化使用 3×3 卷积，像素化使用「缩小再放大」。
+ * 所有滤镜统一走「先产出整层结果画布 → bakeResult 写回」：
+ * 有选区时只把结果合并进选区内，选区外像素保持原样。
  */
 (function () {
   'use strict';
 
+  /**
+   * 把「整层处理结果」写回图层。
+   * 无选区：直接替换图层像素；有选区：选区外保留原像素，选区内用结果。
+   * 注意：调用时 layer.canvas 必须仍是处理前的原像素。
+   */
+  function bakeResult(layer, result) {
+    const w = layer.width, h = layer.height;
+    const selC = (PL.selection && PL.selection.isActive()) ? PL.selection.canvas() : null;
+    if (!selC) {
+      layer.ctx.clearRect(0, 0, w, h);
+      layer.ctx.drawImage(result, 0, 0);
+      return;
+    }
+    // 结果 ∩ 选区
+    const tmp = document.createElement('canvas');
+    tmp.width = w;
+    tmp.height = h;
+    const tc = tmp.getContext('2d');
+    tc.drawImage(result, 0, 0);
+    tc.globalCompositeOperation = 'destination-in';
+    tc.drawImage(selC, 0, 0);
+    // 选区外原图 + 选区内新图
+    const out = document.createElement('canvas');
+    out.width = w;
+    out.height = h;
+    const oc = out.getContext('2d');
+    oc.drawImage(layer.canvas, 0, 0);
+    oc.drawImage(tmp, 0, 0);
+    layer.ctx.clearRect(0, 0, w, h);
+    layer.ctx.drawImage(out, 0, 0);
+  }
+
   PL.filters = {
+    /** 供 curves.js 复用：把整层结果按选区写回 */
+    bakeResult,
+
     /** 由调整参数（-100~100 等）生成 CSS filter 字符串 */
     buildFilter(v) {
       const parts = [];
@@ -29,8 +66,7 @@
       const tc = tmp.getContext('2d');
       tc.filter = filterStr;
       tc.drawImage(layer.canvas, 0, 0);
-      layer.ctx.clearRect(0, 0, layer.width, layer.height);
-      layer.ctx.drawImage(tmp, 0, 0);
+      bakeResult(layer, tmp);
       layer.markDirty();
     },
 
@@ -66,7 +102,11 @@
           d[i + 3] = s[i + 3];
         }
       }
-      ctx.putImageData(out, 0, 0);
+      const tmp = document.createElement('canvas');
+      tmp.width = w;
+      tmp.height = h;
+      tmp.getContext('2d').putImageData(out, 0, 0);
+      bakeResult(layer, tmp);
       layer.markDirty();
     },
 
@@ -80,10 +120,13 @@
       tmp.width = sw;
       tmp.height = sh;
       tmp.getContext('2d').drawImage(layer.canvas, 0, 0, sw, sh);
-      layer.ctx.imageSmoothingEnabled = false;
-      layer.ctx.clearRect(0, 0, w, h);
-      layer.ctx.drawImage(tmp, 0, 0, sw, sh, 0, 0, w, h);
-      layer.ctx.imageSmoothingEnabled = true;
+      const result = document.createElement('canvas');
+      result.width = w;
+      result.height = h;
+      const rc = result.getContext('2d');
+      rc.imageSmoothingEnabled = false;
+      rc.drawImage(tmp, 0, 0, sw, sh, 0, 0, w, h);
+      bakeResult(layer, result);
       layer.markDirty();
     },
   };

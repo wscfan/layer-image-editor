@@ -143,9 +143,16 @@
       const scale = +values.expScale || 1;
       const name = (values.expName || defaultFileName()).trim() || defaultFileName();
 
-      const url = PL.compositor.flatten(mime, quality, bg, scale);
+      // 优先 Blob 导出：不生成超长 base64 字符串，大图更快更省内存；失败再回退 dataURL
+      const blob = await PL.compositor.flattenBlob(mime, quality, bg, scale);
       const a = document.createElement('a');
-      a.href = url;
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        a.href = url;
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } else {
+        a.href = PL.compositor.flatten(mime, quality, bg, scale);
+      }
       a.download = `${name}.${ext}`;
       a.click();
     },

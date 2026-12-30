@@ -163,6 +163,27 @@
   PL.cursorFor = (tool) => TOOL_CURSOR[tool] || 'crosshair';
 
   /**
+   * 有界「按图层 id 一格」的 LRU 缓存。
+   * 单格缓存（全局只记一个 key）在多图层场景（多蒙版/多曲线层交替渲染）会
+   * 每帧互相驱逐，导致重复的全画布像素转换；按 id 各留一格即可稳态命中。
+   */
+  PL.makeIdCache = function (maxEntries = 8) {
+    const m = new Map();
+    return {
+      get(id) {
+        const e = m.get(id);
+        if (e) { m.delete(id); m.set(id, e); } // 触碰即移到最新
+        return e || null;
+      },
+      set(id, entry) {
+        if (m.has(id)) m.delete(id);
+        m.set(id, entry);
+        if (m.size > maxEntries) m.delete(m.keys().next().value); // 驱逐最旧
+      },
+    };
+  };
+
+  /**
    * 像素将被直接修改（画笔/填充/形状/滤镜/缩放等）时，
    * 把文字图层固化为普通像素图层（文字不再可编辑）。
    * 移动类操作不走这里，文字坐标会被同步更新。
